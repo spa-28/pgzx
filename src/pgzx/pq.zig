@@ -62,7 +62,7 @@ const pqsrv = struct {
     }
 
     pub fn waitConnected(conn: *pg.PGconn) !void {
-        try err.wrap(pg.pqsrv_wait_connected, .{ conn, try get_wait_event_connect() });
+        try err.wrap(pg.pgsrv_wait_connected, .{ conn, try get_wait_event_connect() });
     }
 
     inline fn get_wait_event_connect() Error!u32 {
@@ -109,7 +109,7 @@ pub const Conn = struct {
         defer arena.deinit();
         const local_allocator = arena.allocator();
 
-        const conninfoZ = try local_allocator.dupeZ(u8, conninfo);
+        const conninfoZ = try local_allocator.dupeSentinel(u8, conninfo, 0);
         const connector = if (options.wait) &pqsrv.connect else &pqsrv.connectAsync;
         const conn = Self.init(allocator, try connector(conninfoZ));
         conn.checkConnSuccess(options) catch |e| {
@@ -528,8 +528,8 @@ const PGConnParams = struct {
         var i: usize = 0;
         var it = in.iterator();
         while (it.next()) |entry| {
-            keys[i] = try alloc.dupeZ(u8, entry.key_ptr.*);
-            values[i] = try alloc.dupeZ(u8, entry.value_ptr.*);
+            keys[i] = try alloc.dupeSentinel(u8, entry.key_ptr.*, 0);
+            values[i] = try alloc.dupeSentinel(u8, entry.value_ptr.*, 0);
             i += 1;
         }
         keys[i] = null;
@@ -633,48 +633,55 @@ pub const PGQueryParams = struct {
     result_format: c_int = 0,
 };
 
-// Build a set of parameters from Zig values to be used with execParams and
-// sendQueryParams variants.
-//
-// The values and types arrays are allocated in the given allocator.
-//
-// WARNING:
-// Do not deallocate the buffer while the PGQueryParams is still in use.
-// Values are encoded into the given buffer. The values array will hold
-// pointers into the buffer for each value.
+/// Build query parameters using `allocator` for both the arrays and `buffer`.
+/// See `buildParamsWithBufferAllocator` for ownership and lifetime rules or to
+/// supply a different allocator for the buffer.
 pub fn buildParams(
     allocator: std.mem.Allocator,
     buffer: *std.ArrayList(u8),
     args: anytype,
 ) !PGQueryParams {
-    const argsType = @TypeOf(args);
-    const argsInfo = @typeInfo(argsType);
-    if (argsInfo != .@"struct" or !argsInfo.@"struct".is_tuple) {
-        return std.debug.panic("params must be a tuple");
+    return buildParamsWithBufferAllocator(allocator, allocator, buffer, args);
+}
+
+/// Append encoded parameters to `buffer` using `buffer_allocator`. It must be
+/// the allocator used for any existing buffer capacity and for its cleanup.
+/// The caller owns the `values` and `types` arrays allocated by `allocator`.
+/// Their value pointers borrow `buffer`; do not modify or free it while in use.
+/// On error the caller still owns `buffer`, which may contain partial output.
+pub fn buildParamsWithBufferAllocator(
+    allocator: std.mem.Allocator,
+    buffer_allocator: std.mem.Allocator,
+    buffer: *std.ArrayList(u8),
+    args: anytype,
+) !PGQueryParams {
+    const args_info = @typeInfo(@TypeOf(args));
+    if (args_info != .@"struct" or !args_info.@"struct".is_tuple) {
+        @compileError("params must be a tuple");
     }
 
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    var local_allocator = arena.allocator();
+    const local_allocator = arena.allocator();
 
     // The buffer might grow and pointers might get invalidated.
     // Let's collect the positions of the values in the buffer so we can
     // collect the pointers after the encoding buffer has been fully written.
-    var value_indices = try local_allocator.alloc(i32, argsInfo.@"struct".fields.len);
+    const value_indices = try local_allocator.alloc(i32, args.len);
 
-    var types = try allocator.alloc(pg.Oid, argsInfo.@"struct".fields.len);
+    const types = try allocator.alloc(pg.Oid, args.len);
     errdefer allocator.free(types);
 
     {
-        var writer: std.Io.Writer.Allocating = .fromArrayList(allocator, buffer);
-        errdefer buffer.* = writer.toArrayList();
+        var writer: std.Io.Writer.Allocating = .fromArrayList(buffer_allocator, buffer);
+        defer buffer.* = writer.toArrayList();
 
-        inline for (argsInfo.@"struct".fields, 0..) |field, idx| {
-            const codec = conv.find(field.type);
+        inline for (0..args.len) |idx| {
+            const codec = conv.find(@TypeOf(args[idx]));
             types[idx] = codec.OID;
 
             const initPos = writer.written().len;
-            try codec.write(&writer.writer, @field(args, field.name));
+            try codec.write(&writer.writer, args[idx]);
             const pos = writer.written().len;
             if (initPos == pos) {
                 value_indices[idx] = -1;
@@ -682,7 +689,6 @@ pub fn buildParams(
                 value_indices[idx] = @intCast(initPos);
             }
         }
-        buffer.* = writer.toArrayList();
     }
 
     var values = try allocator.alloc([*c]const u8, value_indices.len);
@@ -864,7 +870,7 @@ pub const FieldDescription = struct {
 
     pub fn format(self: FieldDescription) FormatCode {
         const c = pg.PQfformat(self.result.result, @intCast(self.idx));
-        return @enumFromInt(c);
+        return @fromBackingInt(@intCast(c));
     }
 
     pub fn typeOID(self: FieldDescription) pg.Oid {
@@ -1024,41 +1030,61 @@ pub const TestSuite_PQ = struct {
         }
     }
 
+    pub fn testBuildParamsWithBufferAllocator() !void {
+        var storage: [256]u8 = undefined;
+        var fixed = std.heap.FixedBufferAllocator.init(&storage);
+        const buffer_allocator = fixed.allocator();
+        var buffer = try std.ArrayList(u8).initCapacity(buffer_allocator, 1);
+        defer buffer.deinit(buffer_allocator);
+        try buffer.append(buffer_allocator, 'p');
+
+        const params = try buildParamsWithBufferAllocator(allocator, buffer_allocator, &buffer, .{@as(i32, 42)});
+        defer allocator.free(params.types.?);
+        defer allocator.free(params.values);
+
+        try std.testing.expect(fixed.ownsSlice(buffer.items));
+        try std.testing.expectEqualSlices(u8, "p42\x00", buffer.items);
+        try std.testing.expectEqual(@intFromPtr(buffer.items.ptr + 1), @intFromPtr(params.values[0]));
+    }
+
     pub fn testSyntheticRows() !void {
-        const raw = pg.PQmakeEmptyPGresult(null, pg.PGRES_TUPLES_OK) orelse return error.OutOfMemory;
-        errdefer pg.PQclear(raw);
+        var rows = setup: {
+            const raw = pg.PQmakeEmptyPGresult(null, pg.PGRES_TUPLES_OK) orelse return error.OutOfMemory;
+            errdefer pg.PQclear(raw);
 
-        var attrs = [_]pg.PGresAttDesc{
-            .{
-                .name = @constCast("id".ptr),
-                .tableid = 11,
-                .columnid = 1,
-                .format = 0,
-                .typid = pg.INT4OID,
-                .typlen = 4,
-                .atttypmod = -1,
-            },
-            .{
-                .name = @constCast("label".ptr),
-                .tableid = 11,
-                .columnid = 2,
-                .format = 1,
-                .typid = pg.TEXTOID,
-                .typlen = -1,
-                .atttypmod = 12,
-            },
+            var attrs = [_]pg.PGresAttDesc{
+                .{
+                    .name = @constCast("id".ptr),
+                    .tableid = 11,
+                    .columnid = 1,
+                    .format = 0,
+                    .typid = pg.INT4OID,
+                    .typlen = 4,
+                    .atttypmod = -1,
+                },
+                .{
+                    .name = @constCast("label".ptr),
+                    .tableid = 11,
+                    .columnid = 2,
+                    .format = 1,
+                    .typid = pg.TEXTOID,
+                    .typlen = -1,
+                    .atttypmod = 12,
+                },
+            };
+            try std.testing.expectEqual(@as(c_int, 1), pg.PQsetResultAttrs(raw, attrs.len, &attrs));
+            try std.testing.expectEqual(@as(c_int, 1), pg.PQsetvalue(raw, 0, 0, @constCast("1".ptr), 1));
+            try std.testing.expectEqual(@as(c_int, 1), pg.PQsetvalue(raw, 0, 1, @constCast("alpha".ptr), 5));
+            try std.testing.expectEqual(@as(c_int, 1), pg.PQsetvalue(raw, 1, 0, @constCast("22".ptr), 2));
+            try std.testing.expectEqual(@as(c_int, 1), pg.PQsetvalue(raw, 1, 1, null, 0));
+            try std.testing.expectEqual(@as(c_int, 1), pg.PQsetvalue(raw, 2, 0, @constCast("333".ptr), 3));
+            try std.testing.expectEqual(@as(c_int, 1), pg.PQsetvalue(raw, 2, 1, @constCast("omega".ptr), 5));
+            break :setup Rows.init(Result.init(raw));
         };
-        try std.testing.expectEqual(@as(c_int, 1), pg.PQsetResultAttrs(raw, attrs.len, &attrs));
-        try std.testing.expectEqual(@as(c_int, 1), pg.PQsetvalue(raw, 0, 0, @constCast("1".ptr), 1));
-        try std.testing.expectEqual(@as(c_int, 1), pg.PQsetvalue(raw, 0, 1, @constCast("alpha".ptr), 5));
-        try std.testing.expectEqual(@as(c_int, 1), pg.PQsetvalue(raw, 1, 0, @constCast("22".ptr), 2));
-        try std.testing.expectEqual(@as(c_int, 1), pg.PQsetvalue(raw, 1, 1, null, 0));
-
-        var rows = Rows.init(Result.init(raw));
         defer rows.deinit();
 
-        try std.testing.expectEqual(@as(usize, 2), rows.numRowsTotal());
-        try std.testing.expectEqual(@as(usize, 2), rows.numRowsLeft());
+        try std.testing.expectEqual(@as(usize, 3), rows.numRowsTotal());
+        try std.testing.expectEqual(@as(usize, 3), rows.numRowsLeft());
 
         const description = rows.rowDescription();
         try std.testing.expectEqual(@as(usize, 2), description.len());
@@ -1081,12 +1107,17 @@ pub const TestSuite_PQ = struct {
         try std.testing.expect(!first.isNull(0));
         try std.testing.expectEqualSlices(u8, "1", first.data(0)[0..first.len(0)]);
         try std.testing.expectEqualSlices(u8, "alpha", first.data(1)[0..first.len(1)]);
-        try std.testing.expectEqual(@as(usize, 1), rows.numRowsLeft());
+        try std.testing.expectEqual(@as(usize, 2), rows.numRowsLeft());
 
         const second = rows.next().?;
         try std.testing.expectEqualSlices(u8, "22", second.data(0)[0..second.len(0)]);
         try std.testing.expect(second.isNull(1));
         try std.testing.expectEqual(@as(usize, 0), second.len(1));
+        try std.testing.expectEqual(@as(usize, 1), rows.numRowsLeft());
+
+        const third = rows.next().?;
+        try std.testing.expectEqualSlices(u8, "333", third.data(0)[0..third.len(0)]);
+        try std.testing.expectEqualSlices(u8, "omega", third.data(1)[0..third.len(1)]);
         try std.testing.expectEqual(@as(usize, 0), rows.numRowsLeft());
         try std.testing.expect(rows.next() == null);
     }

@@ -24,21 +24,8 @@ run_example() {
 	cd "$cwd" || return 1
 }
 
-test_pgzx() {
-	rc=0
-	zig build -freference-trace -p "$PG_HOME" unit || rc=1
-	psql -U postgres -c "DROP EXTENSION IF EXISTS pgzx_unit"
-	return $rc
-}
-
 echo "Build and install extension"
 eval "$(pgenv)"
-
-log_init_size=0
-if [ -f "$PG_CLUSTER_LOG_FILE" ]; then
-	log_init_size=$(stat -c %s "$PG_CLUSTER_LOG_FILE")
-fi
-echo "Server log size: $log_init_size"
 
 # build examples
 echo "${examples[@]}"
@@ -52,26 +39,31 @@ for job in "${build_jobs[@]}"; do
 	wait "$job" || fail "Failed to build example"
 done
 
-echo -e "\n\nStart PostgreSQL"
-pgstart || fail "Failed to start PostgreSQL"
-trap pgstop TERM INT EXIT
+echo -e "\n\nStart isolated PostgreSQL"
+cluster=$(mktemp -d /tmp/pgzx.XXXXXXXX) || fail "Failed to create test directory"
+cleanup() {
+	pg_ctl -D "$cluster/data" -m immediate stop >/dev/null 2>&1 || true
+	rm -rf -- "$cluster"
+}
+trap cleanup EXIT
+trap 'exit 1' TERM INT
+
+# Examples use PostgreSQL's default port. A private Unix socket lets them
+# keep that port without listening on TCP or sharing a local test server.
+export PGHOST="$cluster" PGPORT=5432 PGDATABASE=postgres
+unset PGHOSTADDR PGSERVICE
+initdb -D "$cluster/data" -U postgres -A trust --no-sync || fail "Failed to initialize PostgreSQL"
+pg_ctl -D "$cluster/data" -l "$cluster/server.log" -o "-c listen_addresses= -k $cluster -p $PGPORT" start || {
+	cat "$cluster/server.log" >&2
+	fail "Failed to start isolated PostgreSQL"
+}
 
 echo -e "\n\nRun pgzx unit tests:"
-test_pgzx || fail "Failed to run pgzx unit tests"
+zig build -freference-trace -p "$PG_HOME" -Dtest-socket="$PGHOST" unit || fail "Failed to run pgzx unit tests"
 
 for example in "${examples[@]}"; do
 	echo -e "\n\nRun example CI script $example"
 	run_example "$example" || fail "Failed to run CI script for $example"
 done
-
-ok=true
-
-if ! $ok; then
-	printf "\n\nServer log:"
-
-	log_size=$(stat -c %s "$PG_CLUSTER_LOG_FILE")
-	tail -c $((log_size - log_init_size)) "$PG_CLUSTER_LOG_FILE"
-	fail "Regression tests failed"
-fi
 
 echo "Success!"

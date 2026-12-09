@@ -110,7 +110,7 @@ fn executorStartHook(queryDesc: [*c]pg.QueryDesc, eflags: c_int) !void {
 
     const event = try allocator.create(AuditEvent);
     event.* = .{
-        .command = @enumFromInt(queryDesc.*.operation),
+        .command = @fromBackingInt(@intCast(queryDesc.*.operation)),
         .commandText = commandText,
         .memctx = memctx,
     };

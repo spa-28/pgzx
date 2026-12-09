@@ -51,8 +51,8 @@ pub fn HTab(comptime Context: type) type {
             entrysize: ?usize = null, // total user element size in bytes
 
             num_partitions: ?usize = null, // # partitions (must be power of 2)
-            segment_size: ?usize = null, // # entries in a segment
-            dir: ?DirConfig = null, // directory size and max size
+            segment_size: ?usize = null, // # entries in a segment (PG15–18 only)
+            dir: ?DirConfig = null, // directory size and max size (PG15–18 only)
             hash: HashValueFunc = Context.DefaultHash, // hash function
             match: pg.HashCompareFunc = null, // key comparison function
             keycopy: pg.HashCopyFunc = null, // key copying function
@@ -60,17 +60,20 @@ pub fn HTab(comptime Context: type) type {
             memctx: pg.MemoryContext = null, // memory context to use for allocations
 
             pub fn getSharedSize(self: Options) usize {
-                const hctl = self.initHashCtl();
-                const flags = self.initFlags();
-                return pg.hash_get_shared_size(&hctl, flags);
+                if (comptime pg.PG_VERSION_NUM >= 190000)
+                    @compileError("PostgreSQL 19 removed directory sizing; use pg.hash_estimate_size with the table's maximum entry count");
+                var hctl = self.initHashCtl();
+                return pg.hash_get_shared_size(&hctl, self.initFlags());
+            }
+
+            fn checkLayout(self: Options) !void {
+                if (pg.PG_VERSION_NUM >= 190000 and (self.segment_size != null or self.dir != null))
+                    return error.UnsupportedHashLayout;
             }
 
             pub fn initHashCtl(self: Options) pg.HASHCTL {
-                return .{
+                var ctl: pg.HASHCTL = .{
                     .num_partitions = @intCast(self.num_partitions orelse 0),
-                    .ssize = @intCast(self.segment_size orelse 0),
-                    .dsize = @intCast(if (self.dir) |d| d.init_size else 0),
-                    .max_dsize = @intCast(if (self.dir) |d| d.max_dsize else pg.NO_MAX_DSIZE),
                     .keysize = @intCast(if (self.keysize) |k| k else Context.keySize()),
                     .entrysize = @intCast(if (self.entrysize) |e| e else Context.entrySize()),
                     .hash = if (self.hash == .Func) self.hash.Func else null,
@@ -80,13 +83,21 @@ pub fn HTab(comptime Context: type) type {
                     .hcxt = self.memctx,
                     .hctl = null,
                 };
+                if (comptime pg.PG_VERSION_NUM < 190000) {
+                    ctl.ssize = @intCast(self.segment_size orelse 0);
+                    ctl.dsize = @intCast(if (self.dir) |d| d.init_size else 0);
+                    ctl.max_dsize = @intCast(if (self.dir) |d| d.max_dsize else pg.NO_MAX_DSIZE);
+                }
+                return ctl;
             }
 
             pub fn initFlags(self: Options) c_int {
                 var flags: c_int = pg.HASH_ELEM;
                 flags |= if (self.num_partitions != null) pg.HASH_PARTITION else 0;
-                flags |= if (self.segment_size != null) pg.HASH_SEGMENT else 0;
-                flags |= if (self.dir != null) pg.HASH_DIRSIZE else 0;
+                if (comptime pg.PG_VERSION_NUM < 190000) {
+                    flags |= if (self.segment_size != null) pg.HASH_SEGMENT else 0;
+                    flags |= if (self.dir != null) pg.HASH_DIRSIZE else 0;
+                }
                 flags |= switch (self.hash) {
                     .Strings => pg.HASH_STRINGS,
                     .Blobs => pg.HASH_BLOBS,
@@ -101,6 +112,7 @@ pub fn HTab(comptime Context: type) type {
         };
 
         pub inline fn init(name: [:0]const u8, nelem: usize, options: Options) !Self {
+            try options.checkLayout();
             const hctl = options.initHashCtl();
             const flags = options.initFlags();
 
@@ -108,19 +120,16 @@ pub fn HTab(comptime Context: type) type {
             return Self.initFrom(created.?);
         }
 
-        /// Initialize a shared memory hash table. Hash tables in shared memory
-        /// can not be expanded on the fly. The size settings should be  a good
-        /// of what the worker will need.
+        /// Initialize a shared memory hash table. PG19 allocates all `max_size`
+        /// entries upfront and does not accept a separate `init_size`.
         pub inline fn initShmem(name: [:0]const u8, init_size: usize, max_size: usize, options: Options) !Self {
-            const hctl = options.initHashCtl();
+            try options.checkLayout();
+            var hctl = options.initHashCtl();
             const flags = options.initFlags();
-            const created = try err.wrap(pg.ShmemInitHash, .{
-                name,
-                @as(c_long, @intCast(init_size)),
-                @as(c_long, @intCast(max_size)),
-                &hctl,
-                flags,
-            });
+            const created = if (comptime pg.PG_VERSION_NUM >= 190000)
+                try err.wrap(pg.ShmemInitHash, .{ name, @as(i64, @intCast(max_size)), &hctl, flags })
+            else
+                try err.wrap(pg.ShmemInitHash, .{ name, @as(c_long, @intCast(init_size)), @as(c_long, @intCast(max_size)), &hctl, flags });
             return Self.initFrom(created.?);
         }
 
@@ -419,6 +428,17 @@ pub const TestSuite_HTab = struct {
 
         const k: u32 = 42;
         try std.testing.expectEqual(table.contains(&k), false);
+    }
+
+    pub fn testVersionedHashLayout() !void {
+        if (comptime pg.PG_VERSION_NUM >= 190000) {
+            try std.testing.expectError(error.UnsupportedHashLayout, IntTable.init("segment sizing", 2, .{ .segment_size = 16 }));
+            try std.testing.expectError(error.UnsupportedHashLayout, IntTable.initShmem("directory sizing", 2, 2, .{ .dir = .{ .init_size = 16 } }));
+        } else {
+            const table = try IntTable.init("segment sizing", 2, .{ .segment_size = 16 });
+            defer table.deinit();
+            try std.testing.expectEqual(@as(usize, 0), table.count());
+        }
     }
 
     pub fn testInitString() !void {

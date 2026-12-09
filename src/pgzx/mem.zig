@@ -36,7 +36,7 @@ fn pgAlloc(ctx: *anyopaque, len: usize, ptr_align: std.mem.Alignment, ret_addr: 
     // alloc. ponytail: alignments >8 (MAXALIGN) are not honored on PG15 —
     // fine for extension structs, revisit if SIMD-typed allocations appear.
     if (comptime pg.PG_VERSION_NUM >= 160000) {
-        return @ptrCast(pg.palloc_aligned(len, @intFromEnum(ptr_align), pg.MCXT_ALLOC_NO_OOM));
+        return @ptrCast(pg.palloc_aligned(len, @backingInt(ptr_align), pg.MCXT_ALLOC_NO_OOM));
     } else {
         return @ptrCast(pg.MemoryContextAllocExtended(pg.CurrentMemoryContext, len, pg.MCXT_ALLOC_NO_OOM));
     }
@@ -285,7 +285,7 @@ pub const MemoryContextAllocator = struct {
         const self: *MemoryContextAllocator = @ptrCast(@alignCast(ctx));
         const memctx = self.ctx;
         const ptr = if (comptime pg.PG_VERSION_NUM >= 160000)
-            pg.MemoryContextAllocAligned(memctx, len, @intFromEnum(ptr_align), self.flags)
+            pg.MemoryContextAllocAligned(memctx, len, @backingInt(ptr_align), self.flags)
         else
             // PG15: no aligned variant; flags are still honored, alignment
             // degrades to MAXALIGN (8).

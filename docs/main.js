@@ -134,6 +134,8 @@
           // user started typing a search query while the page was loading
           curSearchIndex = -1;
           startAsyncSearch();
+        } else {
+          syncDomSearch();
         }
       });
     });

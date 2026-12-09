@@ -8,8 +8,23 @@ pub fn mixed(fcinfo: pg.FunctionCallInfo, value: i32, enabled: bool, label: ?[:0
     return try pgzx.str.format("{d}:{s}", .{ value, label orelse "<null>" });
 }
 
-pub fn required(value: i32) i32 {
-    return value;
+// The SQL regression also exercises a converter without an OID-aware return method.
+const LegacyResult = struct {
+    pub const Type = @This();
+
+    value: i32,
+
+    pub fn fromNullableDatum(d: pg.NullableDatum) !Type {
+        return .{ .value = try pgzx.datum.fromNullableDatum(i32, d) };
+    }
+
+    pub fn toNullableDatum(self: Type) !pg.NullableDatum {
+        return pgzx.datum.toNullableDatum(self.value);
+    }
+};
+
+pub fn required(value: i32) LegacyResult {
+    return .{ .value = value };
 }
 
 pub fn charRoundTrip(value: [:0]const u8) [:0]const u8 {

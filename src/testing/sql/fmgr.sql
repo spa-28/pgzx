@@ -35,7 +35,10 @@ BEGIN
     PERFORM pgzx_test_fmgr_required(NULL);
     RAISE EXCEPTION 'expected non-optional NULL to fail' USING ERRCODE = 'P0001';
 EXCEPTION
-    WHEN SQLSTATE 'XX000' THEN NULL;
+    WHEN SQLSTATE 'XX000' THEN
+        IF SQLERRM IS DISTINCT FROM 'Unexpected error: UnexpectedNullValue' THEN
+            RAISE;
+        END IF;
 END
 $$;
 
@@ -44,7 +47,10 @@ BEGIN
     PERFORM pgzx_test_fmgr_missing(1);
     RAISE EXCEPTION 'expected missing argument to fail' USING ERRCODE = 'P0001';
 EXCEPTION
-    WHEN SQLSTATE 'XX000' THEN NULL;
+    WHEN SQLSTATE 'XX000' THEN
+        IF SQLERRM IS DISTINCT FROM 'Unexpected error: NotEnoughArguments' THEN
+            RAISE;
+        END IF;
 END
 $$;
 

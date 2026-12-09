@@ -26,7 +26,7 @@ pub fn build(b: *std.Build) void {
         .root_dir = ".",
     });
     ext.lib.root_module.addImport("pgzx", pgzx);
-    b.getInstallStep().dependOn(&ext.step);
+    b.getInstallStep().dependOn(ext.step);
 
     // Configure pg_regress based testing for the current extension.
     const extest = pgbuild.addRegress(.{

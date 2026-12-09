@@ -94,8 +94,11 @@ pub fn build(b: *std.Build) void {
             .target = b.graph.host,
             .link_libc = true,
         });
-        tool_module.addIncludePath(.{ .cwd_relative = pgbuild.getIncludeServerDir() });
-        tool_module.addIncludePath(.{ .cwd_relative = pgbuild.getIncludeDir() });
+        // The generator only reflects on declarations, not the PostgreSQL libraries.
+        tool_module.addImport("pgzx_pgsys", b.createModule(.{
+            .root_source_file = pgzx_pgsys.root_source_file,
+            .target = b.graph.host,
+        }));
 
         const tool = b.addExecutable(.{
             .name = "gennodetags",
@@ -185,30 +188,36 @@ pub fn build(b: *std.Build) void {
             },
         });
 
-        steps.install_unit.dependOn(&tests.step);
+        steps.install_unit.dependOn(tests.step);
 
         break :blk tests;
     };
 
-    // Unit test runner
-    {
-        const psql_run_tests = pgbuild.addRunTests(.{
-            .name = "pgzx_unit",
-            .db_user = "postgres",
-            .db_port = 5432,
-        });
+    // Do not run pg_regress against libpq's default server: it recreates its test database.
+    const test_socket = b.option([]const u8, "test-socket", "Private PostgreSQL Unix socket directory for unit tests") orelse "";
+    if (!std.fs.path.isAbsolute(test_socket) or std.mem.findScalar(u8, test_socket, ',') != null) {
+        steps.unit.dependOn(&b.addFail("unit requires -Dtest-socket=<private PostgreSQL socket directory>; ci/run.sh creates one").step);
+        return;
+    }
 
-        psql_run_tests.step.dependOn(&test_ext.step);
-        steps.unit.dependOn(&psql_run_tests.step);
-
-        const regress = pgbuild.addRegress(.{
-            .db_user = "postgres",
-            .db_port = 5432,
-            .root_dir = "src/testing",
-            .scripts = &.{ "fmgr", "guc" },
-        });
-        regress.step.dependOn(&test_ext.step);
-        steps.unit.dependOn(&regress.step);
+    const psql_run_tests = pgbuild.addRunTests(.{
+        .name = "pgzx_unit",
+        .db_user = "postgres",
+        .db_host = test_socket,
+        .db_name = "postgres",
+    });
+    const regress = pgbuild.addRegress(.{
+        .db_user = "postgres",
+        .db_host = test_socket,
+        .db_name = "pgzx_regression",
+        .root_dir = "src/testing",
+        .scripts = &.{ "fmgr", "guc" },
+    });
+    for ([_]*std.Build.Step.Run{ psql_run_tests, regress }) |runner| {
+        runner.setEnvironmentVariable("PGHOSTADDR", "");
+        runner.setEnvironmentVariable("PGSERVICE", "");
+        runner.step.dependOn(test_ext.step);
+        steps.unit.dependOn(&runner.step);
     }
 }
 

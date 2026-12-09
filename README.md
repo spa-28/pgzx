@@ -178,13 +178,13 @@ Note that you can only call the `pgzx.testing.registerTests` function once per e
 }
 ```
 
-To run the unit tests, provided that you are using our sample `build.zig`, you can run:
+To run pgzx's unit and regression tests, use `./ci/run.sh` after selecting and preparing the local PostgreSQL installation. The script starts a temporary PostgreSQL instance reachable only through its private Unix socket. To use the root `zig build unit` target directly, pass `-Dtest-socket` with the socket directory of a disposable instance:
 
 ```sh
-zig build unit -p $PG_HOME
+zig build unit -p "$PG_HOME" -Dtest-socket="$PGHOST"
 ```
 
-Behind the scenes, this builds the extension with the `testfn` build option set to `true`, deploys it in the Postgres instance, and then calls `SELECT run_tests();` to run the tests.
+The target installs the test extension, calls `SELECT run_tests();`, and runs the SQL regressions in a dedicated database that `pg_regress` recreates. Do not point it at a shared PostgreSQL instance.
 
 ## Status/Roadmap
 
@@ -259,6 +259,7 @@ $ nix develop .#pg15
 $ nix develop .#pg16
 $ nix develop .#pg17
 $ nix develop .#pg18
+$ nix develop .#pg19
 ```
 
 Each shell relocates its selected version into `out/<major>` when you run `pglocal`; `pguse <major>` switches `out/default` between already-relocated installations.
@@ -424,21 +425,21 @@ To debug Zig build scripts or the standard library all you need is the original 
 
 ```
 $ zig version
-0.16.0
+0.17.1
 ```
 
 You can clone and checkout the matching release with the `ziglocal` helper:
 
 ```
-$ ziglocal clone --branch 0.16.0
+$ ziglocal clone --branch 0.17.1
 ```
 
-This command clones the `0.16.0` release into the `./out/zig` directory.
+This command clones the `0.17.1` release into the `./out/zig` directory.
 
 Now when building the test extensions you can use the `--zig-lib-dir` CLI flag to tell the compiler to use an alternative library:
 
 ```
-$ zig build unit -p $PG_HOME --zig-lib-dir $PRJ_ROOT/out/zig/lib
+$ zig build install-unit -p "$PG_HOME" --zig-lib-dir "$PRJ_ROOT/out/zig/lib"
 ```
 
 The zig compiler will now use the local checkout to build the `build.zig` file and your project.
@@ -458,13 +459,13 @@ To debug the exact version used by the project, first confirm the pinned release
 
 ```
 $ zig version
-0.16.0
+0.17.1
 ```
 
 Then checkout and compile that release:
 
 ```
-$ ziglocal --branch 0.16.0
+$ ziglocal --branch 0.17.1
 ```
 
 This step will take a while. You will find the compiler and library of your local debug build in the `out/zig/build/stage3` directory.
@@ -473,9 +474,9 @@ This step will take a while. You will find the compiler and library of your loca
 
 ### Which Zig version do you support?
 
-The project supports Zig 0.16.0. The compiler, build system, and standard library evolve together, so using another Zig version is likely to fail.
+The project supports Zig 0.17.1. The compiler, build system, and standard library evolve together, so using another Zig version is likely to fail.
 
-The Nix development shell obtains Zig 0.16.0 from [zig-overlay](https://github.com/mitchellh/zig-overlay), with the exact overlay revision recorded in `flake.lock`. We recommend using the project development shell when building or testing the examples.
+The Nix development shell obtains Zig 0.17.1 from [zig-overlay](https://github.com/mitchellh/zig-overlay), with the exact overlay revision recorded in `flake.lock`. We recommend using the project development shell when building or testing the examples.
 
 If you do not want to install Nix locally, build and run the provided development container with `./dev/docker/build.sh` and `./dev/docker/run.sh`.
 

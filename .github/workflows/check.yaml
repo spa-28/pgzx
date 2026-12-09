@@ -25,7 +25,9 @@ jobs:
       - uses: DeterminateSystems/magic-nix-cache-action@main
       - name: Read supported PostgreSQL versions
         id: postgres
-        run: echo "versions=$(nix eval --json .#lib.postgres.versions)" >> "$GITHUB_OUTPUT"
+        run: |
+          versions=$(nix eval --json .#lib.postgres.versions)
+          echo "versions=$versions" >> "$GITHUB_OUTPUT"
       - name: Run commit checks
         run: nix develop --command -- pre-commit run --all-files --color always
 
@@ -46,8 +48,6 @@ jobs:
       - name: Init Nix environment
         run: nix develop ".#pg${{ matrix.postgres }}" --command -- true
       - name: Create local PostgreSQL installation
-        run: |
-          sudo chown "$USER" /run/postgresql
-          nix develop ".#pg${{ matrix.postgres }}" --command -- ./ci/setup.sh
+        run: nix develop ".#pg${{ matrix.postgres }}" --command -- ./ci/setup.sh
       - name: Build and run tests
         run: nix develop ".#pg${{ matrix.postgres }}" --command -- ./ci/run.sh

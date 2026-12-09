@@ -5,7 +5,7 @@
   # Nix will fetch the flake and stores the hash in the flake.lock file.
   inputs = {
     # Keep nixpkgs aligned with the version used and tested by pgzx.
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
 
     # Flake parts is a library to write flakes in a more modular way similar to
     # NixOS modules.
