@@ -214,8 +214,8 @@ pub fn build(b: *std.Build) void {
         .scripts = &.{ "fmgr", "guc" },
     });
     for ([_]*std.Build.Step.Run{ psql_run_tests, regress }) |runner| {
-        runner.setEnvironmentVariable("PGHOSTADDR", "");
-        runner.setEnvironmentVariable("PGSERVICE", "");
+        runner.removeEnvironmentVariable("PGHOSTADDR");
+        runner.removeEnvironmentVariable("PGSERVICE");
         runner.step.dependOn(test_ext.step);
         steps.unit.dependOn(&runner.step);
     }
