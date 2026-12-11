@@ -8,7 +8,7 @@ cleanup() {
 	if [[ -f $fixture/clusters ]]; then
 		while IFS= read -r cluster; do
 			case $cluster in
-			/tmp/pgzx.???????? | /tmp/pgzx-extension.????????) rm -rf -- "$cluster" ;;
+				/tmp/pgzx.???????? | /tmp/pgzx-extension.????????) rm -rf -- "$cluster" ;;
 			esac
 		done <"$fixture/clusters"
 	fi
