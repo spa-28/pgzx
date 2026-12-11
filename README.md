@@ -35,7 +35,7 @@ The following sample extensions (ordered from simple to complex) show how to use
 ## Docs
 
 
-The reference documentation is available at [here](https://xataio.github.io/pgzx/#docs.pgzx).
+Run `zig build serve_docs` in the development shell and open [the local API reference](http://127.0.0.1:8080/#docs.pgzx). To generate files without serving them, use `zig build docs`; it writes to `zig-out/share/pgzx/docs` without changing the [checked-in reference](docs/). The checked-in and [Xata upstream](https://xataio.github.io/pgzx/#docs.pgzx) copies may lag behind the current source.
 
 We recommend checking the examples in the section above to understand how to use pgzx. The next sections contain a high-level walkthrough of the most important utilities and how they relate to the Postgres internals.
 
@@ -50,7 +50,7 @@ We will create a new project folder for our new extension and initialize the fol
 ```
 $ mkdir my_extension
 $ cd my_extension
-$ nix flake init -t github:xataio/pgzx
+$ nix flake init -t github:spa-28/pgzx
 ```
 
 This step will create a working extension named 'my_extension'. The extension exports a hello world function named `hello()`.
@@ -88,6 +88,8 @@ To report errors during execution, use the [Error][docs_Error] or [ErrorThrow][d
 
 The elog module also exports functions that resemble the C API including functions like `ereport`, `errcode`, or `errmsg`.
 
+Use `pgzx.elog.supports_soft_errors` before constructing an `ErrorSaveContext` (available on PostgreSQL 16 and later). On PostgreSQL 15, `errsave` raises an ordinary `ERROR`, and `errsaveNoJump` returns `error.PGErrorStack`; neither saves a soft error.
+
 If you browse through the Postgres source code, you'll see the [PG_TRY / PG_CATCH / PG_FINALLY](https://github.com/postgres/postgres/blob/master/src/include/utils/elog.h#L318) macros used as a form of "exception handling" in C, catching errors raised by the [ereport](https://www.postgresql.org/docs/current/error-message-reporting.html) family of functions. These macros make use of long jumps (i.e. jumps across function boundaries) to the "catch/finally" destination. This means we need to be careful when calling Postgres functions from Zig. For example, if the called C function raises an `ereport` error, the long jump might skip the Zig code that would have cleaned up resources (e.g. `errdefer`).
 
 pgzx offers an alternative Zig implementation for the PG_TRY family of macros. This typically looks in code something like this:
@@ -114,14 +116,25 @@ The above code pattern is implemented in a [wrap][docs_wrap] convenience functio
 
 Postgres uses a [memory context system](https://github.com/postgres/postgres/blob/master/src/backend/utils/mmgr/README) to manage memory. Memory allocated in a context can be freed all at once (for example, when a query execution is finished), which simplifies memory management significantly, because you only need to track contexts, not individual allocations. Contexts are also hierarchical, so you can create a context that is a child of another context, and when the parent context is freed, all children are freed as well.
 
-pgzx offers custom wrapper Zig allocators that use Postgres' memory context system. The [pgzx.mem.createAllocSetContext][docs_createAllocSetContext] function creates an [pgzx.mem.MemoryContextAllocator][docs_MemoryContextAllocator] that you can use as a Zig allocator. For example:
+Prefer a [context-bound allocator][docs_MemoryContextAllocator] for buffers and collections that may grow while another PostgreSQL context is active. Create a child context with [createAllocSetContext][docs_createAllocSetContext] and pass the same allocator to every operation on the collection:
 
 ```zig
     var memctx = try pgzx.mem.createAllocSetContext("zig_context", .{ .parent = pg.CurrentMemoryContext });
+    defer memctx.deinit();
     const allocator = memctx.allocator();
+
+    var buffer: std.ArrayList(u8) = .empty;
+    defer buffer.deinit(allocator);
+    try buffer.appendSlice(allocator, "payload");
 ```
 
-In the above, note the use of `pg.CurrentMemoryContext` as the parent context. This is the context of the current query execution, and it will be freed when the query is finished. This means that the memory allocated with `allocator` will be freed at the same time.
+Growth stays in `memctx` even if a different context is current. Choose a parent that lives as long as the buffer, and keep `memctx` in place until the collection is done with its allocator. To allocate in an existing context instead, use `MemoryContextAllocator.init(context, .{})`; don't call `deinit` on that wrapper unless you own the context.
+
+With the default allocation flags, alignment above PostgreSQL's `MAXIMUM_ALIGNOF` requires both headers and a running server from PostgreSQL 16.15+, 17.11+, 18.5+, or a final PostgreSQL 19 release. On older releases and PostgreSQL 19 prereleases, those requests return Zig's `error.OutOfMemory` without raising a PostgreSQL error. Starting with PostgreSQL 16, a memory context allocator created with `.flags = 0` can request higher alignment on these builds, but allocation failure may raise PostgreSQL `ERROR` instead. PostgreSQL 15 does not support higher alignment.
+
+Use `PGCurrentContextAllocator` for scratch data scoped to the current context. Call its `remap` directly to grow an existing buffer in its original context or get `null` with the old buffer intact. In contrast, Zig's `realloc` may retry a failed remap by allocating in the current context.
+
+For PostgreSQL's native behavior, call `pgzx.pg.repalloc` explicitly on a live PostgreSQL allocation. Use the returned pointer: the address can change, but the owning context does not. Unlike direct `remap`, native `repalloc` raises PostgreSQL `ERROR` on allocation failure.
 
 It's also possible to register a callback for when the memory context is destroyed or reset. This is useful to free or close resources that are tied to the context (e.g. sockets). pgzx provides an utility to register a callback:
 
@@ -184,20 +197,24 @@ To run pgzx's unit and regression tests, use `./ci/run.sh` after selecting and p
 zig build unit -p "$PG_HOME" -Dtest-socket="$PGHOST"
 ```
 
-The target installs the test extension, calls `SELECT run_tests();`, and runs the SQL regressions in a dedicated database that `pg_regress` recreates. Do not point it at a shared PostgreSQL instance.
+The target installs the test extension, calls `SELECT run_tests();`, and runs the SQL regressions in a dedicated database that `pg_regress` recreates. Do not point it at a shared PostgreSQL instance. To include the libpq reconnect tests in a manual run, start the disposable postmaster with `PGZX_TEST_DISPOSABLE=1` in its environment and create a `pgzx_reset_wait` fixture database. `./ci/run.sh` does both automatically.
 
 ## Status/Roadmap
 
 pgzx is currently under heavy development by the [Xata](https://xata.io) team. If you want to try Zig for writing PostgreSQL extensions, it is easier with pgzx than without, but expect breaking changes and potential instability. If you need help, join us on the [Xata discord](https://xata.io/discord).
 
+CI uses Zig 0.17.1. PostgreSQL versions in the support roadmap:
+
+- PostgreSQL 14 — end of upstream support; not supported by pgzx.
+- [x] PostgreSQL 15 — tested in CI.
+- [x] PostgreSQL 16 — tested in CI.
+- [x] PostgreSQL 17 — tested in CI.
+- [x] PostgreSQL 18 — tested in CI; default Nix development shell.
+- [x] PostgreSQL 19 — tested in CI.
+
+On PostgreSQL 19, omit `HTab.Options.segment_size` and `dir`: PostgreSQL now chooses the internal hash layout, and pgzx rejects those options with `UnsupportedHashLayout`. For shared hash tables, `initShmem` uses `max_size` as the capacity; a separate `init_size` only applies on PostgreSQL 15–18.
+
 * Utilities
-  * [ ] Postgres versions (compile and test)
-    * [ ] Postgres 14
-    * [x] Postgres 15
-    * [x] Postgres 16
-    * [x] Postgres 17
-    * [x] Postgres 18
-    * CI runs the full test suite on Postgres 15–18; the default Nix development shell uses Postgres 18.
   * [x] Logging
   * [x] Error handling
   * [x] Memory context allocators
@@ -206,23 +223,23 @@ pgzx is currently under heavy development by the [Xata](https://xata.io) team. I
   * [x] LWLocks
   * [x] Signals and interrupts
   * [x] String formatting
-  * [ ] Shared memory
-  * [ ] SPI
-  * Postgres data structures wrappers:
-    * Array based list (List)
+  * [x] SPI query execution and result scanning
+  * [x] Test creating and attaching to a shared hash table from separate PostgreSQL 19 backends
+  * PostgreSQL data structure wrappers:
+    * Array-based list (`List`)
         * [x] Pointer list
-        * [ ] int list
-        * [ ] oid list
-        * ...
-    * [ ] Single list
-    * [ ] Double list
+        * [x] Integer list (`IntList`)
+        * [x] OID list (`OidList`)
+    * [x] Singly linked list
+    * [x] Doubly linked list
     * [x] Hash tables
 * Development environment
-  * [ ] Download and vendor Postgres source code
-  * [x] Compile example extensions against the Postgres source code
-  * [x] Build target to run Postgres regression tests
-  * [x] Run unit tests in the Postgres environment
-  * [ ] Provide a standard way to test extensions from separate repos
+  * [ ] Verify a reproducible source build with `pgbuild --branch <release-tag>`; do not vendor PostgreSQL sources.
+  * [x] Compile example extensions against PostgreSQL server headers
+  * [x] Run unit and SQL regression tests against an isolated PostgreSQL instance
+  * [x] Run `./test.sh` in the standalone starter template to build and install the extension, run SQL regressions against a disposable PostgreSQL instance, and clean up on success or failure.
+* Documentation
+  * [ ] Regenerate the checked-in API reference for Zig 0.17.1 and the PostgreSQL 19 changes.
 * Packaging
   * [x] Add support for Zig packaging
 
@@ -328,7 +345,16 @@ INFO:  Target char len: 1
 (1 row)
 ```
 
-The sample extension also supports pg_regress bases testing:
+For a split PostgreSQL installation, where `pg_config --pkglibdir` is outside the installation prefix, set the module destination explicitly when deploying:
+
+```sh
+pg_home=$(dirname -- "$(pg_config --bindir)")
+zig build -p "$pg_home" --prefix-lib-dir "$(pg_config --pkglibdir)"
+```
+
+With a separate staging prefix, Zig keeps the modules under that prefix's `lib/` by default.
+
+The sample extension also supports `pg_regress` testing:
 
 ```
 $ zig build pg_regress --verbose

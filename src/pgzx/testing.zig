@@ -10,7 +10,7 @@ pub const pgzx_err = @import("err.zig");
 
 /// This function registers a set of test suites to be run inside the Postgres server. A `run_tests` function is
 /// registered as a Postgres function that will run all the tests registered. This function is available over
-/// SQL (`SELECT run_tests();`).
+/// SQL (`SELECT run_tests();`). Tests returning `error.SkipZigTest` are reported as skipped and aren't counted as successes.
 ///
 /// You would typically call this function like this:
 ///
@@ -59,12 +59,7 @@ fn runTests(comptime testsuites: anytype) type {
                 success_count += try runTestSuite(T);
             }
 
-            if (success_count > 0) {
-                elog.Info(@src(), "All tests passed\n", .{});
-            } else {
-                elog.Info(@src(), "No tests found\n", .{});
-            }
-
+            elog.Info(@src(), "Passed {d} test(s)\n", .{success_count});
             return success_count;
         }
     };
@@ -79,11 +74,15 @@ fn runTestSuite(T: anytype) !u32 {
         if (comptime std.mem.startsWith(u8, name, "test")) {
             elog.Info(@src(), "Running test: {s}\n", .{name});
 
-            runTestSuiteTest(@field(T, name)) catch |e| {
-                elog.Info(@src(), "FAIL: {s}\n", .{name});
-                return e;
-            };
-            success_count += 1;
+            if (runTestSuiteTest(@field(T, name))) {
+                success_count += 1;
+            } else |e| switch (@as(anyerror, e)) {
+                error.SkipZigTest => elog.Info(@src(), "SKIP: {s}\n", .{name}),
+                else => {
+                    elog.Info(@src(), "FAIL: {s}\n", .{name});
+                    return e;
+                },
+            }
         }
     }
 

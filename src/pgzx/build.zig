@@ -13,6 +13,7 @@ options: struct {
     optimize: std.builtin.OptimizeMode,
 },
 debug: DebugOptions,
+split_layout_check: ?*Step = null,
 
 modules: struct {
     builder: *Build = undefined,
@@ -216,12 +217,15 @@ pub const InstallExtension = struct {
         const extension_dir = b.addInstallExtensionDir(
             resolvePath(b, root_dir, options.extension_dir, "extension") orelse @panic("root_dir or extension_dir"),
         );
+        const install_lib = b.addInstallExtensionLibArtifact(lib, options.name);
+        // If the library needs a split-layout check, neither install may write before it passes.
+        if (b.split_layout_check) |check| extension_dir.step.dependOn(check);
 
         const install_ext = b.std_build.allocator.create(InstallExtension) catch @panic("OOM");
         install_ext.* = .{
             .lib = lib,
             .step = b.joinSteps("install_extension", &.{
-                &b.addInstallExtensionLibArtifact(lib, options.name).step,
+                &install_lib.step,
                 &extension_dir.step,
             }),
             .extension_dir = extension_dir,
@@ -369,12 +373,11 @@ pub fn addInstallExtensionLibArtifact(b: *Build, artifact: *Step.Compile, name: 
     const lib_suffix = artifact.rootModuleTarget().dynamicLibSuffix();
     const plugin_name = std.fmt.allocPrint(b.std_build.allocator, "{s}{s}", .{ name, lib_suffix }) catch @panic("OOM");
 
-    // Split package layouts can report a libdir outside PostgreSQL's home.
-    // Keep staged installations inside the chosen prefix in that case.
     const package_lib_dir = b.getPackageLibDir();
     const relative_lib_dir = b.makeRelPath(package_lib_dir);
-    const target_lib_dir = if (std.mem.eql(u8, relative_lib_dir, "..") or
-        std.mem.startsWith(u8, relative_lib_dir, ".." ++ std.fs.path.sep_str)) "." else relative_lib_dir;
+    const check = b.splitLayoutCheck(relative_lib_dir);
+    // For a split layout, let Zig's --prefix-lib-dir select the destination.
+    const target_lib_dir: std.Build.InstallDir = if (check != null) .lib else .{ .custom = relative_lib_dir };
 
     const artifact_file = artifact.getEmittedBin();
     if (b.debug.extension_lib) {
@@ -383,16 +386,42 @@ pub fn addInstallExtensionLibArtifact(b: *Build, artifact: *Step.Compile, name: 
 
         std.debug.print("Configure step: install extension lib: {s} -> {s}/{s}\n", .{
             artifact_file.getDisplayName(),
-            target_lib_dir,
+            if (check != null) "--prefix-lib-dir" else relative_lib_dir,
             plugin_name,
         });
     }
 
-    return b.std_build.addInstallFileWithDir(
-        artifact_file,
-        .{ .custom = target_lib_dir },
-        plugin_name,
-    );
+    const install = b.std_build.addInstallFileWithDir(artifact_file, target_lib_dir, plugin_name);
+    if (check) |step| install.step.dependOn(step);
+    return install;
+}
+
+fn splitLayoutCheck(b: *Build, relative_lib_dir: []const u8) ?*Step {
+    if (!std.mem.eql(u8, relative_lib_dir, "..") and
+        !std.mem.startsWith(u8, relative_lib_dir, ".." ++ std.fs.path.sep_str)) return null;
+    if (b.split_layout_check) |step| return step;
+
+    // Zig resolves the prefix at execution time.
+    const check = b.std_build.addSystemCommand(&.{
+        "sh",                        "-ec",
+        \\prefix=$(realpath -m -- "$1")
+        \\pg_home=$(realpath -m -- "$3")
+        \\if [ "$prefix" = "$pg_home" ]; then
+        \\  lib_dir=$(realpath -m -- "$2")
+        \\  pkg_dir=$(realpath -m -- "$4")
+        \\  if [ "$lib_dir" != "$pkg_dir" ]; then
+        \\    printf 'PostgreSQL uses a separate module directory. Add --prefix-lib-dir "%s" to the build command.\n' "$4" >&2
+        \\    exit 1
+        \\  fi
+        \\fi
+        ,
+        "check-pgzx-install-layout",
+    });
+    check.addDirectoryArg2(.{ .relative = .{ .base = .deployed_prefix } }, .{ .make_absolute = true });
+    check.addDirectoryArg2(.{ .relative = .{ .base = .deployed_lib } }, .{ .make_absolute = true });
+    check.addArgs(&.{ b.getPGHome(), b.getPackageLibDir() });
+    b.split_layout_check = &check.step;
+    return &check.step;
 }
 
 pub fn addInstallExtensionDir(b: *Build, source_dir: []const u8) *Step.InstallDir {
@@ -417,6 +446,8 @@ pub fn installExtensionDir(b: *Build, source_dir: []const u8) void {
 pub const PGRegressOptions = struct {
     scripts: []const []const u8,
     root_dir: []const u8,
+    /// Write results separately from SQL fixtures. Defaults to root_dir.
+    output_dir: ?[]const u8 = null,
 
     db_user: ?[]const u8 = null,
     db_host: ?[]const u8 = null,
@@ -435,7 +466,7 @@ pub fn addRegress(b: *Build, options: PGRegressOptions) *Step.Run {
         "--inputdir",
         root_dir,
         "--outputdir",
-        root_dir,
+        options.output_dir orelse root_dir,
     });
 
     const version = b.runPGConfig("--version");
@@ -490,7 +521,7 @@ pub fn addRunTests(b: *Build, options: RunTestsOptions) *Step.Run {
         .{options.name},
     ) catch @panic("OOM");
     const psql_exe = b.getPsqlPath();
-    const runner = b.std_build.addSystemCommand(&.{ psql_exe, "-v", "ON_ERROR_STOP=1", "-c", sql });
+    const runner = b.std_build.addSystemCommand(&.{ psql_exe, "-X", "-v", "ON_ERROR_STOP=1", "-c", sql });
     b.addConnectionArgs(runner, options);
     return runner;
 }

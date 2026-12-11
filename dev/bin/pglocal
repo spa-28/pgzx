@@ -24,19 +24,19 @@ Usage: $0 [outdir]
 POSITIONAL_ARGS=()
 while [[ $# -gt 0 ]]; do
 	case $1 in
-		-h)
-			echo "$USAGE"
-			exit 0
-			;;
-		--* | -*)
-			echo "Unknown option $1"
-			echo "$USAGE"
-			exit 1
-			;;
-		*)
-			POSITIONAL_ARGS+=("$1") # save positional arg
-			shift                   # past argument
-			;;
+	-h)
+		echo "$USAGE"
+		exit 0
+		;;
+	--* | -*)
+		echo "Unknown option $1"
+		echo "$USAGE"
+		exit 1
+		;;
+	*)
+		POSITIONAL_ARGS+=("$1") # save positional arg
+		shift                   # past argument
+		;;
 	esac
 done
 set -- "${POSITIONAL_ARGS[@]}" # restore positional parameters
@@ -60,8 +60,8 @@ new_install_dir=$outdir/$postgres_major_version
 
 prepare_target_dirs() {
 	local dest_dir=$1 src_dir=$2 target
-	# Follow only the source root; do not write through earlier destination symlinks.
-	find -H "$src_dir" -type d -printf '%P\n' | while IFS= read -r dir; do
+	# Do not write through earlier destination symlinks.
+	find "${3:--H}" "$src_dir" -type d -printf '%P\0' | while IFS= read -r -d '' dir; do
 		target="$dest_dir${dir:+/$dir}"
 		if [ -L "$target" ]; then
 			rm "$target" || return 1
@@ -90,23 +90,34 @@ cp_direct_files() {
 	done
 }
 
+copy_regular_files() {
+	local dest_dir=$1 src_dir=$2
+	find "${3:--H}" "$src_dir" -type f -printf '%P\0' | while IFS= read -r -d '' file; do
+		cp -LT --remove-destination "$src_dir/$file" "$dest_dir/$file" || return 1
+	done
+}
+
 cp_recursive() {
 	local dest_dir=$1
 	local src_dir=$2
+	local copy_dir_link=${3:-}
 	if [ ! -d "$src_dir" ]; then
 		mkdir -p "$dest_dir"
 		return
 	fi
 	prepare_target_dirs "$dest_dir" "$src_dir"
+	copy_regular_files "$dest_dir" "$src_dir"
 
-	find -H "$src_dir" -type f -printf '%P\n' | while IFS= read -r file; do
-		cp -T --remove-destination "$src_dir/$file" "$dest_dir/$file" || return 1
-	done
-
-	# Dereference file symlinks, but keep directory symlinks without walking them.
-	find -H "$src_dir" -type l -printf '%P\n' | while IFS= read -r link; do
+	# Dereference file symlinks; keep directory symlinks unless explicitly selected.
+	find -H "$src_dir" -type l -printf '%P\0' | while IFS= read -r -d '' link; do
 		if [ -d "$src_dir/$link" ]; then
-			copy_symlink "$src_dir/$link" "$dest_dir/$link" || return 1
+			if [ "$link" = "$copy_dir_link" ]; then
+				# Copy valid directory/file targets; leave dangling links out of the local copy.
+				prepare_target_dirs "$dest_dir/$link" "$src_dir/$link" -L || return 1
+				copy_regular_files "$dest_dir/$link" "$src_dir/$link" -L || return 1
+			else
+				copy_symlink "$src_dir/$link" "$dest_dir/$link" || return 1
+			fi
 		else
 			cp -LT --remove-destination "$src_dir/$link" "$dest_dir/$link" || return 1
 		fi
@@ -155,8 +166,8 @@ cp_recursive "$new_install_dir/lib/postgresql" "$("$PG_CONFIG" --pkglibdir)/post
 # copy locale
 cp_recursive "$new_install_dir/share/locale" "$("$PG_CONFIG" --localedir)"
 
-# copy share
-cp_recursive "$new_install_dir/share/postgresql" "$("$PG_CONFIG" --sharedir)"
+# The extension directory must be a local, writable copy for extension installation.
+cp_recursive "$new_install_dir/share/postgresql" "$("$PG_CONFIG" --sharedir)" extension
 
 chmod -R +w "$new_install_dir"
 

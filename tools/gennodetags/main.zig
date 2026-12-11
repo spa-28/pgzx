@@ -82,6 +82,7 @@ pub fn main(init: std.process.Init) !void {
         \\    }
         \\    return null;
         \\}
+        \\
     );
 
     try std.Io.Dir.cwd().writeFile(init.io, .{

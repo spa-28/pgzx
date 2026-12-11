@@ -107,7 +107,10 @@ pub fn OptConv(comptime C: anytype) type {
             if (d.isnull) {
                 return null;
             }
-            return try C.fromNullableDatumWithOID(d, oid);
+            return try if (@hasDecl(C, "fromNullableDatumWithOID"))
+                C.fromNullableDatumWithOID(d, oid)
+            else
+                C.fromNullableDatum(d);
         }
 
         pub fn toNullableDatum(v: Type) !pg.NullableDatum {
@@ -116,7 +119,10 @@ pub fn OptConv(comptime C: anytype) type {
 
         pub fn toNullableDatumWithOID(v: Type, oid: ?pg.Oid) !pg.NullableDatum {
             if (v) |value| {
-                return try C.toNullableDatumWithOID(value, oid);
+                return if (@hasDecl(C, "toNullableDatumWithOID"))
+                    C.toNullableDatumWithOID(value, oid)
+                else
+                    C.toNullableDatum(value);
             } else {
                 return .{
                     .value = 0,

@@ -1,10 +1,14 @@
 const pgzx = @import("pgzx.zig");
 const fmgr_tests = @import("testing/fmgr.zig");
 const guc_tests = @import("testing/guc.zig");
+const pg19_shmem = @import("testing/pg19_shmem.zig");
 const varatt = @import("pgzx/varatt.zig");
+
+const is_pg19 = pgzx.pg.PG_VERSION_NUM / 10000 == 19;
 
 pub export fn _PG_init() void {
     guc_tests.register();
+    if (comptime is_pg19) pg19_shmem.register();
 }
 
 comptime {
@@ -13,6 +17,10 @@ comptime {
     pgzx.PG_FUNCTION_V1("pgzx_test_fmgr_required", fmgr_tests.required);
     pgzx.PG_FUNCTION_V1("pgzx_test_fmgr_char_round_trip", fmgr_tests.charRoundTrip);
     pgzx.PG_FUNCTION_V1("pgzx_test_fmgr_name_round_trip", fmgr_tests.nameRoundTrip);
+    if (is_pg19) {
+        pgzx.PG_FUNCTION_V1("pgzx_test_shmem_write", pg19_shmem.write);
+        pgzx.PG_FUNCTION_V1("pgzx_test_shmem_read", pg19_shmem.read);
+    }
 
     pgzx.testing.registerTests(
         @import("build_options").testfn,

@@ -61,6 +61,11 @@ pub inline fn ereportNoJump(src: SourceLocation, level: Level, opts: anytype) er
     try ereportDomainNoJump(src, level, null, opts);
 }
 
+/// Whether PostgreSQL can save an error into an ErrorSaveContext instead of raising ERROR.
+pub const supports_soft_errors = @hasDecl(pg, "ErrorSaveContext") and
+    @hasDecl(pg, "errsave_start") and @hasDecl(pg, "errsave_finish");
+
+/// Report a soft error when supported and given an ErrorSaveContext; otherwise raise ERROR.
 pub inline fn errsave(src: SourceLocation, context: ?*pg.Node, opts: anytype) void {
     errsaveDomain(src, context, null, opts);
 }
@@ -130,10 +135,12 @@ pub inline fn errfinish(src: SourceLocation, kargs: struct { allow_longjmp: bool
 }
 
 pub inline fn errsave_start(context: ?*pg.Node, domain: ?[:0]const u8) bool {
+    if (comptime !supports_soft_errors) return errstart(.Error, domain);
     return pg.errsave_start(context, if (domain) |d| d.ptr else null);
 }
 
 pub inline fn errsave_finish(src: SourceLocation, context: ?*pg.Node, kargs: struct { allow_longjmp: bool }) err.ElogIndicator!void {
+    if (comptime !supports_soft_errors) return errfinish(src, .{ .allow_longjmp = kargs.allow_longjmp });
     if (kargs.allow_longjmp) {
         return pg.errsave_finish(context, src.file, @as(c_int, @intCast(src.line)), src.fn_name);
     }
@@ -275,6 +282,7 @@ const _self = @import("elog.zig");
 pub const api = struct {
     pub const Field = _self.Field;
     pub const Level = _self.Level;
+    pub const supports_soft_errors = _self.supports_soft_errors;
     pub const OptField = _self.OptField;
     pub const OptHideContext = _self.OptHideContext;
     pub const OptHideStatement = _self.OptHideStatement;
@@ -667,26 +675,42 @@ pub const TestSuite_Elog = struct {
         try std.testing.expectEqualStrings("expected Error helper", std.mem.span(error_data.*.message));
     }
 
+    pub fn testErrsaveWithoutContext() !void {
+        errsaveNoJump(@src(), null, .{
+            errcode(pg.ERRCODE_INVALID_TEXT_REPRESENTATION),
+            errmsg("error without a soft-error context", .{}),
+        }) catch |caught| {
+            const error_data = copyAndFlushTestErrorData();
+            if (error_data == null) return error.MissingErrorData;
+            defer pg.FreeErrorData(error_data);
+
+            try std.testing.expectEqual(error.PGErrorStack, caught);
+            try std.testing.expectEqual(pg.ERRCODE_INVALID_TEXT_REPRESENTATION, error_data.*.sqlerrcode);
+            try std.testing.expectEqualStrings("error without a soft-error context", std.mem.span(error_data.*.message));
+            return;
+        };
+        return error.ExpectedPostgresError;
+    }
+
     pub fn testErrsaveSoftError() !void {
-        if (comptime pg.PG_VERSION_NUM >= 160000) {
-            var save = std.mem.zeroInit(pg.ErrorSaveContext, .{
-                .type = @as(pg.NodeTag, @intCast(pg.T_ErrorSaveContext)),
-                .details_wanted = true,
-            });
+        if (comptime !supports_soft_errors) return error.SkipZigTest;
+        var save = std.mem.zeroInit(pg.ErrorSaveContext, .{
+            .type = @as(pg.NodeTag, @intCast(pg.T_ErrorSaveContext)),
+            .details_wanted = true,
+        });
 
-            errsave(@src(), @ptrCast(&save), .{
-                errcode(pg.ERRCODE_INVALID_TEXT_REPRESENTATION),
-                errmsg("expected soft error", .{}),
-                errdetail("expected soft detail", .{}),
-            });
+        errsave(@src(), @ptrCast(&save), .{
+            errcode(pg.ERRCODE_INVALID_TEXT_REPRESENTATION),
+            errmsg("expected soft error", .{}),
+            errdetail("expected soft detail", .{}),
+        });
 
-            try std.testing.expect(save.error_occurred);
-            if (save.error_data == null) return error.MissingErrorData;
-            defer pg.FreeErrorData(save.error_data);
+        try std.testing.expect(save.error_occurred);
+        if (save.error_data == null) return error.MissingErrorData;
+        defer pg.FreeErrorData(save.error_data);
 
-            try std.testing.expectEqual(pg.ERRCODE_INVALID_TEXT_REPRESENTATION, save.error_data.*.sqlerrcode);
-            try std.testing.expectEqualStrings("expected soft error", std.mem.span(save.error_data.*.message));
-            try std.testing.expectEqualStrings("expected soft detail", std.mem.span(save.error_data.*.detail));
-        }
+        try std.testing.expectEqual(pg.ERRCODE_INVALID_TEXT_REPRESENTATION, save.error_data.*.sqlerrcode);
+        try std.testing.expectEqualStrings("expected soft error", std.mem.span(save.error_data.*.message));
+        try std.testing.expectEqualStrings("expected soft detail", std.mem.span(save.error_data.*.detail));
     }
 };

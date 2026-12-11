@@ -123,6 +123,11 @@
 #include "nodes/plannodes.h"
 #include "nodes/primnodes.h"
 #include "nodes/print.h"
+#if PG_VERSION_NUM >= 160000
+#include "nodes/queryjumble.h"
+#else
+#include "utils/queryjumble.h"
+#endif
 #include "nodes/readfuncs.h"
 #include "nodes/replnodes.h"
 #include "nodes/subscripting.h"
@@ -196,5 +201,6 @@
 #include "tcop/utility.h"
 // libpq support
 #include "libpq-fe.h"
+#include "libpq-events.h"
 #include "libpq/libpq-be.h"
 #include "libpqsrv.h"

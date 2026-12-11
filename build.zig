@@ -59,7 +59,7 @@ pub fn build(b: *std.Build) void {
             .cwd_relative = "/usr/include/x86_64-linux-gnu",
         });
 
-        const module = translate_c.createModule();
+        const module = translate_c.addModule("pgzx_pgsys");
 
         // Internal C headers
         module.addIncludePath(b.path("./src/pgzx/c/include/"));
@@ -130,35 +130,23 @@ pub fn build(b: *std.Build) void {
 
     // docs step
     {
-        // Internal target to build the docs from the document. The generated
-        // documentation is installed in the <prefix>/share/pgzx/doc folder.
+        // Install generated docs under the chosen prefix, leaving the checked-in site alone.
         const obj = b.addObject(.{
             .name = "docs",
             .root_module = pgzx,
         });
+        const generated_docs = obj.getEmittedDocs();
         const install_docs = b.addInstallDirectory(.{
-            .source_dir = obj.getEmittedDocs(),
+            .source_dir = generated_docs,
             .install_dir = .prefix,
             .install_subdir = "share/pgzx/docs",
         });
         steps.docs.dependOn(&install_docs.step);
 
-        const del_docs = b.addSystemCommand(&[_][]const u8{
-            "rm", "-fr", "./docs",
+        const serve_docs = b.addSystemCommand(&.{
+            "python3", "-m", "http.server", "8080", "--bind", "127.0.0.1", "--directory",
         });
-        const copy_docs = b.addSystemCommand(&[_][]const u8{
-            "cp", "-fr", "./zig-out/share/pgzx/docs", ".",
-        });
-
-        copy_docs.step.dependOn(&del_docs.step);
-        copy_docs.step.dependOn(&install_docs.step);
-        steps.docs.dependOn(&copy_docs.step);
-
-        // Use python to serve the docs via http.
-        const serve_docs = b.addSystemCommand(&[_][]const u8{
-            "python3", "-m", "http.server", "8080", "--directory", "./docs",
-        });
-        serve_docs.step.dependOn(&copy_docs.step);
+        serve_docs.addDirectoryArg(generated_docs);
         steps.serve_docs.dependOn(&serve_docs.step);
     }
 

@@ -8,7 +8,7 @@ pub fn mixed(fcinfo: pg.FunctionCallInfo, value: i32, enabled: bool, label: ?[:0
     return try pgzx.str.format("{d}:{s}", .{ value, label orelse "<null>" });
 }
 
-// The SQL regression also exercises a converter without an OID-aware return method.
+// The SQL regression also exercises a converter without OID-aware methods.
 const LegacyResult = struct {
     pub const Type = @This();
 
@@ -27,7 +27,15 @@ pub fn required(value: i32) LegacyResult {
     return .{ .value = value };
 }
 
-pub fn charRoundTrip(value: [:0]const u8) [:0]const u8 {
+comptime {
+    pgzx.PG_FUNCTION_V1("pgzx_test_fmgr_optional_legacy", optionalLegacy);
+}
+
+fn optionalLegacy(value: ?LegacyResult) ?LegacyResult {
+    return value;
+}
+
+pub fn charRoundTrip(value: ?[:0]const u8) ?[:0]const u8 {
     return value;
 }
 

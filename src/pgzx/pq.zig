@@ -61,10 +61,6 @@ const pqsrv = struct {
         return connOrErr(@ptrCast(maybeConn));
     }
 
-    pub fn waitConnected(conn: *pg.PGconn) !void {
-        try err.wrap(pg.pgsrv_wait_connected, .{ conn, try get_wait_event_connect() });
-    }
-
     inline fn get_wait_event_connect() Error!u32 {
         return pg.PG_WAIT_EXTENSION;
         // if (wait_event_connect == 0) {
@@ -134,10 +130,6 @@ pub const Conn = struct {
         return conn;
     }
 
-    fn waitConnected(self: *const Self) !void {
-        return pqsrv.waitConnected(self.conn);
-    }
-
     inline fn checkConnSuccess(self: *const Self, options: Options) !void {
         if (!options.wait or !options.check) {
             return;
@@ -159,11 +151,32 @@ pub const Conn = struct {
         return pg.PQresetStart(self.conn) != 0;
     }
 
+    /// Reset the connection without transferring ownership, even if the reset fails.
     pub fn resetWait(self: *const Self) !void {
-        if (!self.reset()) {
-            return error.OperationFailed;
+        if (!self.reset()) return error.OperationFailed;
+
+        const wait_event = try pqsrv.get_wait_event_connect();
+        // libpq requires a writable socket before the first poll.
+        var polling: PollingStatus = pg.PGRES_POLLING_WRITING;
+        while (true) {
+            const socket_event = switch (polling) {
+                pg.PGRES_POLLING_OK => return,
+                pg.PGRES_POLLING_READING => pg.WL_SOCKET_READABLE,
+                pg.PGRES_POLLING_WRITING => if (@import("builtin").os.tag == .windows and self.status() == pg.CONNECTION_STARTED)
+                    pg.WL_SOCKET_CONNECTED
+                else
+                    pg.WL_SOCKET_WRITEABLE,
+                else => return error.OperationFailed,
+            };
+            const events = try err.wrap(pg.WaitLatchOrSocket, .{
+                pg.MyLatch, pg.WL_EXIT_ON_PM_DEATH | pg.WL_LATCH_SET | socket_event, self.socket(), 0, wait_event,
+            });
+            if (checkFlag(pg.WL_LATCH_SET, events)) {
+                pg.ResetLatch(pg.MyLatch);
+                try intr.CheckForInterrupts();
+            }
+            if (events & socket_event != 0) polling = try err.wrap(Self.resetPoll, .{self});
         }
-        try self.waitConnected();
     }
 
     pub fn resetPoll(self: *const Self) PollingStatus {
@@ -901,6 +914,94 @@ fn pqError(src: std.builtin.SourceLocation, conn: ?*pg.PGconn) error{PGErrorStac
 
 pub const TestSuite_PQ = struct {
     const allocator = @import("mem.zig").PGCurrentContextAllocator;
+
+    fn connectForResetTest(dbname: ?[]const u8) !Conn {
+        // Only run the reconnect tests on an explicitly disposable postmaster.
+        const disposable = pg.getenv("PGZX_TEST_DISPOSABLE");
+        if (disposable == null or !std.mem.eql(u8, std.mem.span(disposable), "1")) return error.SkipZigTest;
+
+        // Reconnect only through the same filesystem socket as this test session.
+        if (comptime !@hasDecl(pg, "struct_sockaddr_un")) return error.InvalidResetTestSocket;
+        const port = pg.MyProcPort orelse return error.InvalidResetTestSocket;
+        if (port.*.laddr.addr.ss_family != pg.AF_UNIX) return error.InvalidResetTestSocket;
+        const addr: *const pg.struct_sockaddr_un = @ptrCast(&port.*.laddr.addr);
+        const path = std.mem.sliceTo(&addr.sun_path, 0);
+        if (!std.fs.path.isAbsolute(path) or std.mem.findScalar(u8, path, ',') != null) return error.InvalidResetTestSocket;
+        const dir = std.fs.path.dirname(path) orelse return error.InvalidResetTestSocket;
+        const socket_name = std.fs.path.basename(path);
+        const prefix = ".s.PGSQL.";
+        if (!std.mem.startsWith(u8, socket_name, prefix)) return error.InvalidResetTestSocket;
+
+        // Libpq ignores empty array parameters; inherited hostaddr or service can override the socket.
+        const hostaddr = pg.getenv("PGHOSTADDR");
+        if ((hostaddr != null and hostaddr[0] != 0) or pg.getenv("PGSERVICE") != null) return error.UnsafeResetTestConnectionEnvironment;
+
+        var params = ConnParams.init(allocator);
+        defer params.deinit();
+        try params.put("host", dir);
+        try params.put("port", socket_name[prefix.len..]);
+        try params.put("user", std.mem.span(port.*.user_name));
+        try params.put("dbname", dbname orelse std.mem.span(port.*.database_name));
+        return try Conn.connectParams(allocator, params, .{ .wait = true, .check = true });
+    }
+
+    pub fn testResetWaitRetainsConnectionAfterCancel() !void {
+        const conn = try connectForResetTest(null);
+        const Events = struct {
+            destroyed: bool = false,
+            resets: usize = 0,
+
+            fn record(id: pg.PGEventId, _: ?*anyopaque, state: ?*anyopaque) callconv(.c) c_int {
+                const events: *@This() = @ptrCast(@alignCast(state.?));
+                switch (id) {
+                    pg.PGEVT_CONNDESTROY => events.destroyed = true,
+                    pg.PGEVT_CONNRESET => events.resets += 1,
+                    else => {},
+                }
+                return 1;
+            }
+        };
+        var events: Events = .{};
+        defer if (!events.destroyed) conn.finish();
+        try std.testing.expect(pg.PQregisterEventProc(conn.conn, Events.record, "reset_wait_test", &events) == 1);
+
+        if (comptime pg.PG_VERSION_NUM >= 190000) {
+            pg.StatementCancelHandler(0, null);
+        } else {
+            pg.StatementCancelHandler(0);
+        }
+        try std.testing.expectError(error.PGErrorStack, conn.resetWait());
+        const error_data = pg.CopyErrorData();
+        pg.FlushErrorState();
+        defer pg.FreeErrorData(error_data);
+        try std.testing.expectEqual(pg.ERRCODE_QUERY_CANCELED, error_data.*.sqlerrcode);
+        if (events.destroyed) return error.ResetDestroyedConnection;
+
+        try conn.resetWait();
+        try std.testing.expect(conn.status() == pg.CONNECTION_OK);
+        try std.testing.expectEqual(@as(usize, 1), events.resets);
+        conn.finish();
+        try std.testing.expect(events.destroyed);
+    }
+
+    pub fn testResetWaitReportsRejectedStartup() !void {
+        const fixture_db = "pgzx_reset_wait";
+        const conn = try connectForResetTest(fixture_db);
+        defer conn.finish();
+        const control = try connectForResetTest(null);
+        defer control.finish();
+
+        // Commit the change independently of the transaction running the test.
+        _ = pg.PQsetErrorVerbosity(conn.conn, pg.PQERRORS_SQLSTATE);
+        try control.execCommand("ALTER DATABASE " ++ fixture_db ++ " ALLOW_CONNECTIONS false", .{});
+        const reset_result = conn.resetWait();
+        try control.execCommand("ALTER DATABASE " ++ fixture_db ++ " ALLOW_CONNECTIONS true", .{});
+
+        try std.testing.expectError(error.OperationFailed, reset_result);
+        try std.testing.expect(conn.status() == pg.CONNECTION_BAD);
+        // 55000 identifies the server's rejection, not a libpq transport failure.
+        try std.testing.expectStringEndsWith(conn.errorMessage() orelse "", ":  55000\n");
+    }
 
     fn expectEncoded(comptime T: type, value: T, expected: []const u8) !void {
         var writer: std.Io.Writer.Allocating = .init(allocator);

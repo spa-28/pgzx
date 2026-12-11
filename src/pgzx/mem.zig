@@ -9,37 +9,78 @@ const pg = @import("pgzx_pgsys");
 const meta = @import("meta.zig");
 const err = @import("err.zig");
 
-/// Simple allocator that uses palloc, pfree, and repalloc.
-/// These functions will use the current memory context established in the
-/// Postgres process. For data structures `MemoryContextAllocator` to ensure that
-/// The memory is always allocated and freed on the same memory context.
+/// Allocator for scratch data scoped to the current PostgreSQL memory context.
+/// Prefer `MemoryContextAllocator` for containers that may grow while a
+/// different context is current.
 ///
-/// The allocator uses MCXT_ALLOC_NO_OOM which will tells the postgres API
-/// to not throw an error in case there is not enough memory available.
-/// The zig allocation APIs will still return an OutOfMemory error that can
-/// be handled internally. If we can't recover from OOM we should capture
-/// and throw a memory error ourselves in the error handler.
+/// The allocation hook returns null on OOM. Alignments above PostgreSQL's
+/// `MAXIMUM_ALIGNOF` require PostgreSQL 16.15+, 17.11+, 18.5+, or a final 19.x
+/// release, in both the build headers and the running server. Other versions
+/// return null rather than asking PostgreSQL for an unsafe no-OOM allocation.
+///
+/// Remapping grows in the original memory context. If it fails, Zig's `realloc`
+/// may fall back to allocating in the current context. For strict context
+/// ownership across context switches, use `remap` or a context-bound allocator.
 pub const PGCurrentContextAllocator: std.mem.Allocator = .{
     .ptr = undefined,
     .vtable = &.{
         .alloc = &pgAlloc,
         .free = &pgFree,
         .resize = &pgResize,
-        .remap = &pgRemap,
+        .remap = &pgCurrentRemap,
     },
 };
 
 fn pgAlloc(ctx: *anyopaque, len: usize, ptr_align: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
     _ = ret_addr;
     _ = ctx;
-    // PG15 has no aligned allocation API; fall back to the plain context
-    // alloc. ponytail: alignments >8 (MAXALIGN) are not honored on PG15 —
-    // fine for extension structs, revisit if SIMD-typed allocations appear.
-    if (comptime pg.PG_VERSION_NUM >= 160000) {
-        return @ptrCast(pg.palloc_aligned(len, @backingInt(ptr_align), pg.MCXT_ALLOC_NO_OOM));
-    } else {
-        return @ptrCast(pg.MemoryContextAllocExtended(pg.CurrentMemoryContext, len, pg.MCXT_ALLOC_NO_OOM));
+    return allocInContext(pg.CurrentMemoryContext, len, ptr_align, pg.MCXT_ALLOC_NO_OOM);
+}
+
+fn supportsAlignedNoOOM(version_num: u32, version: []const u8) bool {
+    // Numeric versions exclude configure's arbitrary --with-extra-version suffix.
+    return switch (version_num / 10000) {
+        16 => version_num >= 160015,
+        17 => version_num >= 170011,
+        18 => version_num >= 180005,
+        // PG19 prereleases share 190000 with 19.0; only final releases start with 19.<digit>.
+        19 => version.len >= 4 and std.mem.startsWith(u8, version, "19.") and std.ascii.isDigit(version[3]),
+        else => false,
+    };
+}
+
+fn serverSupportsAlignedNoOOM() bool {
+    // Read the internal GUCs without allocating or reporting an error. The
+    // numeric GUC uses a static buffer; parse it before the next lookup.
+    const number = pg.GetConfigOption("server_version_num", true, false);
+    if (number == null) return false;
+    const version_num = std.fmt.parseUnsigned(u32, std.mem.span(number), 10) catch return false;
+    if (version_num / 10000 != 19) return supportsAlignedNoOOM(version_num, "");
+    const version = pg.GetConfigOption("server_version", true, false);
+    return version != null and supportsAlignedNoOOM(version_num, std.mem.span(version));
+}
+
+fn allocInContext(context: pg.MemoryContext, len: usize, ptr_align: std.mem.Alignment, flags: c_int) ?[*]u8 {
+    const limit: usize = if (flags & pg.MCXT_ALLOC_HUGE == 0) pg.MaxAllocSize else pg.MaxAllocHugeSize;
+    if (len > limit) return null;
+    const alignment = ptr_align.toByteUnits();
+    if (alignment <= pg.MAXIMUM_ALIGNOF)
+        return @ptrCast(pg.MemoryContextAllocExtended(context, len, flags));
+
+    // PG15 lacks an aligned allocation API. PG16+ requires alignment below 128 MiB.
+    if (comptime pg.PG_VERSION_NUM < 160000) return null;
+    if (alignment >= 128 * 1024 * 1024) return null;
+
+    // Reserve space for PostgreSQL's redirect chunk header and optional debug sentinel.
+    const padding = alignment + 2 * @sizeOf(u64) + 1;
+    if (len > limit - padding) return null;
+
+    if (flags & pg.MCXT_ALLOC_NO_OOM != 0) {
+        if (comptime !supportsAlignedNoOOM(pg.PG_VERSION_NUM, pg.PG_VERSION)) return null;
+        // Minor releases can load the same extension binary, so check the server too.
+        if (!serverSupportsAlignedNoOOM()) return null;
     }
+    return @ptrCast(pg.MemoryContextAllocAligned(context, len, alignment, flags));
 }
 
 fn pgFree(ctx: *anyopaque, buf: []u8, buf_align: std.mem.Alignment, ret_addr: usize) void {
@@ -63,10 +104,20 @@ fn pgResize(ctx: *anyopaque, buf: []u8, buf_align: std.mem.Alignment, new_len: u
 }
 
 fn pgRemap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
-    _ = ctx;
-    _ = alignment;
-    _ = ret_addr;
-    return @ptrCast(pg.repalloc(memory.ptr, new_len));
+    // Keep in-place shrinks. A bound allocator can let Zig allocate and copy
+    // using the same context and flags on growth.
+    if (new_len == memory.len or pgResize(ctx, memory, alignment, new_len, ret_addr)) return memory.ptr;
+    return null;
+}
+
+fn pgCurrentRemap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+    if (pgRemap(ctx, memory, alignment, new_len, ret_addr)) |ptr| return ptr;
+
+    const owner = pg.GetMemoryChunkContext(memory.ptr);
+    const ptr = allocInContext(owner, new_len, alignment, pg.MCXT_ALLOC_NO_OOM) orelse return null;
+    @memcpy(ptr[0..memory.len], memory);
+    pg.pfree(memory.ptr);
+    return ptr;
 }
 
 pub fn getErrorContext() MemoryContextAllocator {
@@ -191,7 +242,11 @@ pub const TempMemoryContext = struct {
     }
 };
 
-/// Allocator that uses a Postgres memory context.
+/// Allocator bound to a PostgreSQL memory context. Allocations, including
+/// `realloc` growth, use the bound context regardless of `CurrentMemoryContext`.
+/// By default it has the same alignment limits as `PGCurrentContextAllocator`.
+/// Explicit flags without `MCXT_ALLOC_NO_OOM` (e.g. `.flags = 0`) allow
+/// over-alignment on PostgreSQL 16 and later, and let PostgreSQL raise ERROR on OOM.
 pub const MemoryContextAllocator = struct {
     // `MemoryContext` already is a pointer type.
     // We only capture the pointer to make sure that all allocation will happen on the chosen memory context.
@@ -283,27 +338,108 @@ pub const MemoryContextAllocator = struct {
     fn context_alloc(ctx: *anyopaque, len: usize, ptr_align: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
         _ = ret_addr;
         const self: *MemoryContextAllocator = @ptrCast(@alignCast(ctx));
-        const memctx = self.ctx;
-        const ptr = if (comptime pg.PG_VERSION_NUM >= 160000)
-            pg.MemoryContextAllocAligned(memctx, len, @backingInt(ptr_align), self.flags)
-        else
-            // PG15: no aligned variant; flags are still honored, alignment
-            // degrades to MAXALIGN (8).
-            pg.MemoryContextAllocExtended(memctx, len, self.flags);
-        return @ptrCast(ptr);
+        return allocInContext(self.ctx, len, ptr_align, self.flags);
     }
 };
 
 pub const TestSuite_Mem = struct {
     pub fn testCurrentContextAllocator() !void {
         const allocator = PGCurrentContextAllocator;
+        const owner = pg.CurrentMemoryContext;
+        var temporary = try createAllocSetContext("test_realloc_current", .{ .parent = owner });
+        defer temporary.deinit();
         var buf = try allocator.alloc(u8, 10);
         defer allocator.free(buf);
+        @memset(buf, 42);
 
-        try std.testing.expectEqual(10, buf.len);
-
+        _ = pg.MemoryContextSwitchTo(temporary.context());
+        defer _ = pg.MemoryContextSwitchTo(owner);
         buf = try allocator.realloc(buf, 20);
+        try std.testing.expectEqual(owner, pg.GetMemoryChunkContext(buf.ptr));
         try std.testing.expectEqual(20, buf.len);
+        try std.testing.expect(std.mem.allEqual(u8, buf[0..10], 42));
+    }
+
+    pub fn testCurrentRemapRejectsOversizedGrowth() !void {
+        const allocator = PGCurrentContextAllocator;
+        const owner = pg.CurrentMemoryContext;
+        var scratch = try createAllocSetContext("test_remap_scratch", .{ .parent = owner });
+        defer scratch.deinit();
+        var buf = try allocator.dupe(u8, "original");
+        defer allocator.free(buf);
+
+        const previous = pg.MemoryContextSwitchTo(scratch.context());
+        defer _ = pg.MemoryContextSwitchTo(previous);
+        // The size is invalid without needing to exhaust memory.
+        if (allocator.remap(buf, pg.MaxAllocSize + 1)) |grown| {
+            // Don't touch the full range if a regression accepts the oversized request.
+            buf = &.{};
+            pg.pfree(grown.ptr);
+            return error.UnexpectedRemap;
+        }
+        try std.testing.expectEqual(owner, pg.GetMemoryChunkContext(buf.ptr));
+        try std.testing.expectEqualStrings("original", buf);
+    }
+
+    pub fn testAllocatorAlignment() !void {
+        const versions = [_]struct { u32, []const u8, bool }{
+            .{ 150019, "15.19", false },
+            .{ 160014, "16.14", false },
+            .{ 160015, "16.15", true },
+            .{ 170010, "17.10", false },
+            .{ 170011, "17.11", true },
+            .{ 180000, "18.0", false },
+            .{ 180004, "18.4", false },
+            .{ 180004, "18.42", false }, // A suffix may begin with a digit.
+            .{ 180005, "18.5", true },
+            .{ 180006, "18.6-local", true },
+            .{ 190000, "19beta2", false },
+            .{ 190000, "19rc1", false },
+            .{ 190000, "19devel", false },
+            .{ 190000, "19.0", true },
+            .{ 190000, "19.0-local", true },
+            .{ 190000, "19.0 (Debian package)", true },
+            .{ 190001, "19.1", true },
+        };
+        for (versions) |version| {
+            try std.testing.expectEqual(version[2], supportsAlignedNoOOM(version[0], version[1]));
+        }
+
+        var memctx = try createAllocSetContext("testAllocatorAlignment", .{ .flags = pg.MCXT_ALLOC_NO_OOM | pg.MCXT_ALLOC_ZERO });
+        defer memctx.deinit();
+        var throwing = MemoryContextAllocator.init(memctx.context(), .{ .flags = 0 });
+
+        const alignment = comptime std.mem.Alignment.fromByteUnits(256);
+        const aligned_no_oom = supportsAlignedNoOOM(pg.PG_VERSION_NUM, pg.PG_VERSION) and serverSupportsAlignedNoOOM();
+        const cases = .{
+            .{ PGCurrentContextAllocator, aligned_no_oom, false },
+            .{ memctx.allocator(), aligned_no_oom, true },
+            .{ throwing.allocator(), pg.PG_VERSION_NUM >= 160000, false },
+        };
+        inline for (cases) |case| {
+            const allocator, const supported, const zeroed = case;
+            try std.testing.expectEqual(null, allocator.rawAlloc(pg.MaxAllocHugeSize + 1, alignment, 0));
+            if (!supported) {
+                try std.testing.expectError(error.OutOfMemory, allocator.alignedAlloc(u8, alignment, 33));
+            } else {
+                const ptr = allocator.rawAlloc(33, alignment, 0) orelse return error.OutOfMemory;
+                defer pg.pfree(ptr); // The pointer must be compatible with native PostgreSQL free.
+                try std.testing.expect(alignment.check(@intFromPtr(ptr)));
+                if (zeroed) try std.testing.expect(std.mem.allEqual(u8, ptr[0..33], 0));
+
+                var buf = try allocator.alignedAlloc(u8, alignment, 33);
+                defer allocator.free(buf);
+                @memset(buf, 42);
+                const old = buf.ptr;
+                buf = try allocator.realloc(buf, 19);
+                try std.testing.expectEqual(old, buf.ptr);
+                buf = try allocator.realloc(buf, 67);
+                try std.testing.expectEqual(67, buf.len);
+                try std.testing.expect(alignment.check(@intFromPtr(buf.ptr)));
+                try std.testing.expect(std.mem.allEqual(u8, buf[0..19], 42));
+                if (zeroed) try std.testing.expect(std.mem.allEqual(u8, buf[19..], 0));
+            }
+        }
     }
 
     pub fn testAPI_GetErrorContext() !void {
@@ -368,17 +504,23 @@ pub const TestSuite_Mem = struct {
     }
 
     pub fn testMemoryContext_allocator() !void {
-        var memctx = try createAllocSetContext("testAllocator", .{});
+        var memctx = try createAllocSetContext("testAllocator", .{ .parent = pg.CurrentMemoryContext });
         defer memctx.deinit();
+        var scratch = try createAllocSetContext("testAllocatorScratch", .{ .parent = memctx.context() });
+        defer scratch.deinit();
 
         const allocator = memctx.allocator();
         var buf = try allocator.alloc(u8, 10);
         defer allocator.free(buf);
+        @memset(buf, 42);
+        try std.testing.expectEqual(memctx.context(), pg.GetMemoryChunkContext(buf.ptr));
 
-        try std.testing.expectEqual(10, buf.len);
-
+        const previous = pg.MemoryContextSwitchTo(scratch.context());
+        defer _ = pg.MemoryContextSwitchTo(previous);
         buf = try allocator.realloc(buf, 20);
         try std.testing.expectEqual(20, buf.len);
+        try std.testing.expectEqual(memctx.context(), pg.GetMemoryChunkContext(buf.ptr));
+        try std.testing.expect(std.mem.allEqual(u8, buf[0..10], 42));
     }
 
     pub fn testMemoryContext_reset() !void {
