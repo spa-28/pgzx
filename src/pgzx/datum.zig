@@ -107,7 +107,10 @@ pub fn OptConv(comptime C: anytype) type {
             if (d.isnull) {
                 return null;
             }
-            return try C.fromNullableDatumWithOID(d, oid);
+            return try if (@hasDecl(C, "fromNullableDatumWithOID"))
+                C.fromNullableDatumWithOID(d, oid)
+            else
+                C.fromNullableDatum(d);
         }
 
         pub fn toNullableDatum(v: Type) !pg.NullableDatum {
@@ -116,7 +119,10 @@ pub fn OptConv(comptime C: anytype) type {
 
         pub fn toNullableDatumWithOID(v: Type, oid: ?pg.Oid) !pg.NullableDatum {
             if (v) |value| {
-                return try C.toNullableDatumWithOID(value, oid);
+                return if (@hasDecl(C, "toNullableDatumWithOID"))
+                    C.toNullableDatumWithOID(value, oid)
+                else
+                    C.toNullableDatum(value);
             } else {
                 return .{
                     .value = 0,
@@ -209,7 +215,7 @@ inline fn normalizeOid(oid: ?pg.Oid) pg.Oid {
 
 pub const Void = SimpleConv(void, idDatum, toVoid);
 pub const Bool = SimpleConv(bool, datumGetBool, boolGetDatum);
-pub const Int8 = SimpleConv(i8, datumGetInt8, pg.Int8GetDatum);
+pub const Int8 = SimpleConv(i8, datumGetInt8, int8GetDatum);
 pub const Int16 = SimpleConv(i16, pg.DatumGetInt16, pg.Int16GetDatum);
 pub const Int32 = SimpleConv(i32, pg.DatumGetInt32, pg.Int32GetDatum);
 pub const Int64 = SimpleConv(i64, pg.DatumGetInt64, pg.Int64GetDatum);
@@ -256,6 +262,11 @@ fn toVoid(d: void) pg.Datum {
 
 fn datumGetInt8(d: pg.Datum) i8 {
     return @bitCast(@as(u8, @truncate(d)));
+}
+
+fn int8GetDatum(value: i8) pg.Datum {
+    // Match the old Int8GetDatum's signed conversion, removed in PG19.
+    return pg.Int16GetDatum(value);
 }
 
 pub fn getDatumStringLike(datum: pg.Datum, oid: pg.Oid) ![]const u8 {
@@ -344,12 +355,12 @@ pub fn sliceToDatumName(slice: []const u8) !pg.Datum {
     const name = try mem.PGCurrentContextAllocator.create(pg.NameData);
     name.* = .{};
     std.mem.copyForwards(u8, name.data[0..slice.len], slice);
-    return pg.PointerGetDatum(name);
+    return @intFromPtr(name);
 }
 
 pub inline fn sliceToDatumCString(slice: []const u8) !pg.Datum {
     const alloc = mem.PGCurrentContextAllocator;
-    const slice_z = try alloc.dupeZ(u8, slice);
+    const slice_z = try alloc.dupeSentinel(u8, slice, 0);
     return pg.CStringGetDatum(slice_z.ptr);
 }
 
@@ -359,7 +370,7 @@ pub inline fn sliceToDatumCStringZ(slice: [:0]const u8) !pg.Datum {
 
 pub inline fn sliceToDatumText(slice: []const u8) !pg.Datum {
     const text = pg.cstring_to_text_with_len(slice.ptr, @intCast(slice.len));
-    return pg.PointerGetDatum(text);
+    return @intFromPtr(text);
 }
 
 pub inline fn sliceToDatumTextZ(slice: [:0]const u8) !pg.Datum {
@@ -442,7 +453,7 @@ pub const TestSuite_Datum = struct {
     pub fn testTextConversionCopiesPayload() !void {
         const value = "copied text";
         const text = pg.cstring_to_text_with_len(value.ptr, @intCast(value.len));
-        const result = try getDatumTextSliceZ(pg.PointerGetDatum(text));
+        const result = try getDatumTextSliceZ(@intFromPtr(text));
 
         try std.testing.expectEqualStrings(value, result);
         try std.testing.expectEqual(@as(u8, 0), result.ptr[result.len]);

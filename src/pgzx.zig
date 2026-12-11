@@ -14,6 +14,8 @@ pub const bgworker = @import("pgzx/bgworker.zig");
 
 pub const collections = @import("pgzx/collections.zig");
 pub const PointerListOf = collections.list.PointerListOf;
+pub const IntList = collections.list.IntList;
+pub const OidList = collections.list.OidList;
 pub const listItemsOf = collections.list.listItemsOf;
 pub const SList = collections.slist.SList;
 pub const DList = collections.dlist.DList;

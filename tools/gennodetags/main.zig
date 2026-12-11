@@ -1,10 +1,6 @@
 const std = @import("std");
 
-const pg = @cImport({
-    @cInclude("c.h");
-    @cInclude("utils/palloc.h");
-    @cInclude("nodes/nodes.h");
-});
+const pg = @import("pgzx_pgsys");
 
 const tagsOnly = std.StaticStringMap(void).initComptime([_]struct { []const u8 }{
     // Internal markers
@@ -45,33 +41,25 @@ pub fn main(init: std.process.Init) !void {
     );
 
     // 1. collect all node tags into `node_tags` list using comptime reflection.
-    @setEvalBranchQuota(50000);
-    var node_tags = std.ArrayList([]const u8).empty;
-    defer node_tags.deinit(arena);
-    const pg_mod = @typeInfo(pg).@"struct";
-    inline for (pg_mod.decls) |decl| {
-        const name = decl.name;
-        if (std.mem.startsWith(u8, name, "T_")) {
-            node_tags.append(arena, decl.name) catch |err| {
-                fatal("build node tags list: {}\n", .{err});
-            };
-        }
-    }
+    @setEvalBranchQuota(500_000);
+    const names = comptime std.meta.declarations(pg);
 
     // 2. Create `Tag enum` with all known node tags.
     try buf.appendSlice(arena, "pub const Tag = enum (pg.NodeTag) {\n");
-    for (node_tags.items) |tag| {
-        try buf.print(arena, "{s} = pg.{s},\n", .{ tag[2..], tag });
+    inline for (names) |tag| {
+        if (comptime std.mem.startsWith(u8, tag, "T_"))
+            try buf.print(arena, "{s} = pg.{s},\n", .{ tag[2..], tag });
     }
     try buf.appendSlice(arena, "};\n\n");
 
     // 3. Create types -> tags mappings. Only add tags for valid types.
     try buf.appendSlice(arena, "pub const TypeTagTable = .{\n");
-    for (node_tags.items) |tag| {
-        if (tagsOnly.has(tag))
-            continue;
-
-        try buf.print(arena, ".{{pg.{s}, pg.{s}}},\n", .{ tag, tag[2..] });
+    inline for (names) |tag| {
+        if (comptime std.mem.startsWith(u8, tag, "T_") and
+            !tagsOnly.has(tag) and @hasDecl(pg, tag[2..]))
+        {
+            try buf.print(arena, ".{{pg.{s}, pg.{s}}},\n", .{ tag, tag[2..] });
+        }
     }
     try buf.appendSlice(arena, "};\n");
 
@@ -79,14 +67,14 @@ pub fn main(init: std.process.Init) !void {
         \\pub inline fn findTag(comptime T: type) ?Tag {
         \\    inline for (TypeTagTable) |entry| {
         \\        if (entry[1] == T) {
-        \\            return @enumFromInt(entry[0]);
+        \\            return @fromBackingInt(entry[0]);
         \\        }
         \\    }
         \\    return null;
         \\}
         \\
         \\pub inline fn findType(comptime tag: Tag) ?type {
-        \\    const tag_int: c_int = @intCast(@intFromEnum(tag));
+        \\    const tag_int: c_int = @intCast(@backingInt(tag));
         \\    inline for (TypeTagTable) |entry| {
         \\        if (entry[0] == tag_int) {
         \\            return entry[1];
@@ -94,6 +82,7 @@ pub fn main(init: std.process.Init) !void {
         \\    }
         \\    return null;
         \\}
+        \\
     );
 
     try std.Io.Dir.cwd().writeFile(init.io, .{

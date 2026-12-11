@@ -55,61 +55,72 @@ fi
 rootdir=${PRJ_ROOT:-$(git rev-parse --show-toplevel)}
 outdir=${1:-$rootdir/out}
 
-postgres_major_version=$($PG_CONFIG --version | awk '{print $2}' | sed 's/\..*$//')
+postgres_major_version=$("$PG_CONFIG" --version | awk '{print $2}' | sed 's/\..*$//')
 new_install_dir=$outdir/$postgres_major_version
+
+prepare_target_dirs() {
+	local dest_dir=$1 src_dir=$2 target
+	# Do not write through earlier destination symlinks.
+	find "${3:--H}" "$src_dir" -type d -printf '%P\0' | while IFS= read -r -d '' dir; do
+		target="$dest_dir${dir:+/$dir}"
+		if [ -L "$target" ]; then
+			rm "$target" || return 1
+		fi
+		mkdir -p "$target" && chmod u+w "$target" || return 1
+	done
+}
+
+copy_symlink() {
+	if [ -L "$2" ] || [ ! -e "$2" ]; then
+		ln -sfn "$(realpath "$1")" "$2"
+	fi
+}
 
 cp_direct_files() {
 	local dest_dir=$1
 	local src_dir=$2
-	mkdir -p "$dest_dir"
+	prepare_target_dirs "$dest_dir" "$src_dir"
 
-	# prepare sub directories in the destination directory to ensure write permissions.
-	find "$src_dir" -type d -printf '%P\n' | while read -r dir; do
-		target="${dest_dir}/${dir}"
-		mkdir -p "$target" && chmod u+w "$target" || return 1
+	find -H "$src_dir" -maxdepth 1 -type f -printf '%P\n' | while IFS= read -r file; do
+		cp -T --remove-destination "$src_dir/$file" "$dest_dir/$file" || return 1
 	done
 
-	# # copy the actual files only
-	find "$src_dir" -maxdepth 1 -type f | while read -r file; do
-		cp --remove-destination "$file" "$dest_dir" || return 1
+	find -H "$src_dir" -maxdepth 1 -type l -printf '%P\n' | while IFS= read -r link; do
+		copy_symlink "$src_dir/$link" "$dest_dir/$link" || return 1
 	done
+}
 
-	# create symlinks
-	find "$src_dir" -maxdepth 1 -type l | while read -r link; do
-		# Directory symlinks are copied explicitly when needed.
-		[ -d "$link" ] && continue
-		target="$dest_dir/$(basename "$link")"
-		if [ -L "$target" ] || [ ! -e "$target" ]; then
-			ln -sfn "$(realpath "$link")" "$target" || return 1
-		fi
+copy_regular_files() {
+	local dest_dir=$1 src_dir=$2
+	find "${3:--H}" "$src_dir" -type f -printf '%P\0' | while IFS= read -r -d '' file; do
+		cp -LT --remove-destination "$src_dir/$file" "$dest_dir/$file" || return 1
 	done
 }
 
 cp_recursive() {
 	local dest_dir=$1
 	local src_dir=$2
-	mkdir -p "$dest_dir"
-
+	local copy_dir_link=${3:-}
 	if [ ! -d "$src_dir" ]; then
-		return 0
+		mkdir -p "$dest_dir"
+		return
 	fi
+	prepare_target_dirs "$dest_dir" "$src_dir"
+	copy_regular_files "$dest_dir" "$src_dir"
 
-	# prepare sub directories in the destination directory to ensure write permissions.
-	find "$src_dir" -type d -printf '%P\n' | while read -r dir; do
-		target="${dest_dir}/${dir}"
-		mkdir -p "$target" && chmod u+w "$target" || return 1
-	done
-
-	# copy the actual files only
-	find "$src_dir" -type f -printf '%P\n' | while read -r file; do
-		cp --remove-destination "$src_dir/$file" "$dest_dir/$file" || return 1
-	done
-
-	# copy symlinked files by dereferencing them
-	find "$src_dir" -type l -printf '%P\n' | while read -r link; do
-		# Directory symlinks are copied explicitly when needed.
-		[ -d "$src_dir/$link" ] && continue
-		cp -L --remove-destination "$src_dir/$link" "$dest_dir/$link" || return 1
+	# Dereference file symlinks; keep directory symlinks unless explicitly selected.
+	find -H "$src_dir" -type l -printf '%P\0' | while IFS= read -r -d '' link; do
+		if [ -d "$src_dir/$link" ]; then
+			if [ "$link" = "$copy_dir_link" ]; then
+				# Copy valid directory/file targets; leave dangling links out of the local copy.
+				prepare_target_dirs "$dest_dir/$link" "$src_dir/$link" -L || return 1
+				copy_regular_files "$dest_dir/$link" "$src_dir/$link" -L || return 1
+			else
+				copy_symlink "$src_dir/$link" "$dest_dir/$link" || return 1
+			fi
+		else
+			cp -LT --remove-destination "$src_dir/$link" "$dest_dir/$link" || return 1
+		fi
 	done
 }
 
@@ -153,10 +164,10 @@ cp_recursive "$new_install_dir/lib/pkgconfig" "$("$PG_CONFIG" --pkglibdir)/pkgco
 cp_recursive "$new_install_dir/lib/postgresql" "$("$PG_CONFIG" --pkglibdir)/postgresql"
 
 # copy locale
-cp_recursive "$new_install_dir/share/locale" "$($PG_CONFIG --localedir)"
+cp_recursive "$new_install_dir/share/locale" "$("$PG_CONFIG" --localedir)"
 
-# copy share
-cp_recursive "$new_install_dir/share/postgresql" "$($PG_CONFIG --sharedir)"
+# The extension directory must be a local, writable copy for extension installation.
+cp_recursive "$new_install_dir/share/postgresql" "$("$PG_CONFIG" --sharedir)" extension
 
 chmod -R +w "$new_install_dir"
 

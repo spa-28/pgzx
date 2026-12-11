@@ -110,7 +110,7 @@ fn executorStartHook(queryDesc: [*c]pg.QueryDesc, eflags: c_int) !void {
 
     const event = try allocator.create(AuditEvent);
     event.* = .{
-        .command = @enumFromInt(queryDesc.*.operation),
+        .command = @fromBackingInt(@intCast(queryDesc.*.operation)),
         .commandText = commandText,
         .memctx = memctx,
     };
@@ -263,7 +263,11 @@ fn pgaudit_zig_MemoryContextCallback(memctx: pg.MemoryContext) void {
     freeEvent(event);
 }
 
-fn eventToJSON(event: *AuditEvent, writer: *std.Io.Writer) !void {
+fn eventToJSON(event: *AuditEvent) !std.Io.Writer.Allocating {
+    // Keep the JSON buffer in the event's context, not the caller's current context.
+    var json: std.Io.Writer.Allocating = .init(event.memctx.allocator());
+    errdefer json.deinit();
+    const writer = &json.writer;
     _ = try writer.write("{\"operation\": ");
     try std.json.Stringify.encodeJsonString(@tagName(event.command), .{}, writer);
 
@@ -293,21 +297,15 @@ fn eventToJSON(event: *AuditEvent, writer: *std.Io.Writer) !void {
         try std.json.Stringify.encodeJsonString(event.commandText, .{}, writer);
     }
     _ = try writer.write("}");
+    return json;
 }
 
 fn logAuditEvent(event: *AuditEvent) !void {
     std.log.debug("pgaudit_zig: logAuditEvent\n", .{});
 
-    var string = std.ArrayList(u8).empty;
-    defer string.deinit(pgzx.mem.PGCurrentContextAllocator);
-    var str_writer: std.Io.Writer.Allocating = .fromArrayList(pgzx.mem.PGCurrentContextAllocator, &string);
-    defer str_writer.deinit();
-
-    try eventToJSON(event, &str_writer.writer);
-    try str_writer.writer.flush();
-    string = str_writer.toArrayList();
-
-    std.log.debug("pgaudit_zig: logAuditEvent: {s}\n", .{string.items});
+    var json = try eventToJSON(event);
+    defer json.deinit();
+    std.log.debug("pgaudit_zig: logAuditEvent: {s}\n", .{json.written()});
 }
 
 const Tests = struct {
@@ -340,31 +338,25 @@ const Tests = struct {
         try std.testing.expectEqual(0, list.items.len);
     }
 
-    // Test for eventToJSON function.
     pub fn testEventToJSON() !void {
         var memctx = try pgzx.mem.createAllocSetContext("pgaudit_zig_tests_context", .{ .parent = pg.CurrentMemoryContext });
         defer memctx.deinit();
-        const allocator = memctx.allocator();
+        var scratch = try pgzx.mem.createTempAllocSet("pgaudit_zig_tests_scratch", .{ .parent = memctx.context() });
+        defer scratch.deinit();
 
+        const statement = "select 'a long audit message that grows the JSON buffer " ++
+            "without depending on which PostgreSQL memory context is active'";
         var event = AuditEvent{
             .command = Commands.CMD_SELECT,
-            .commandText = "select test()",
+            .commandText = statement,
             .memctx = memctx,
         };
+        var json = try eventToJSON(&event);
+        defer json.deinit();
 
-        var string = std.ArrayList(u8).empty;
-        defer string.deinit(allocator);
-        var str_writer: std.Io.Writer.Allocating = .fromArrayList(allocator, &string);
-        defer str_writer.deinit();
-
-        try eventToJSON(&event, &str_writer.writer);
-        try str_writer.writer.flush();
-        string = str_writer.toArrayList();
-
-        const expected =
-            \\{"operation": "CMD_SELECT", "commandText": "select test()"}
-        ;
-        try std.testing.expectEqualSlices(u8, expected, string.items);
+        const expected = "{\"operation\": \"CMD_SELECT\", \"commandText\": \"" ++ statement ++ "\"}";
+        try std.testing.expectEqualSlices(u8, expected, json.written());
+        try std.testing.expectEqual(memctx.context(), pg.GetMemoryChunkContext(@constCast(json.written().ptr)));
     }
 };
 

@@ -12,4 +12,3 @@ fi
 
 pglocal
 pguse "$PGZX_POSTGRES_VERSION"
-pginit

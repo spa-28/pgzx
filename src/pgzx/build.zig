@@ -13,6 +13,7 @@ options: struct {
     optimize: std.builtin.OptimizeMode,
 },
 debug: DebugOptions,
+split_layout_check: ?*Step = null,
 
 modules: struct {
     builder: *Build = undefined,
@@ -181,7 +182,7 @@ pub const ExtensionVersion = struct {
 pub const InstallExtension = struct {
     lib: *Step.Compile,
     extension_dir: *Step.InstallDir,
-    step: Step,
+    step: *Step,
 
     pub const Options = struct {
         // plugin opts
@@ -216,12 +217,15 @@ pub const InstallExtension = struct {
         const extension_dir = b.addInstallExtensionDir(
             resolvePath(b, root_dir, options.extension_dir, "extension") orelse @panic("root_dir or extension_dir"),
         );
+        const install_lib = b.addInstallExtensionLibArtifact(lib, options.name);
+        // If the library needs a split-layout check, neither install may write before it passes.
+        if (b.split_layout_check) |check| extension_dir.step.dependOn(check);
 
         const install_ext = b.std_build.allocator.create(InstallExtension) catch @panic("OOM");
         install_ext.* = .{
             .lib = lib,
-            .step = b.joinSteps("install_extension", .{
-                &b.addInstallExtensionLibArtifact(lib, options.name).step,
+            .step = b.joinSteps("install_extension", &.{
+                &install_lib.step,
                 &extension_dir.step,
             }),
             .extension_dir = extension_dir,
@@ -355,7 +359,7 @@ pub fn addInstallExtension(b: *Build, options: InstallExtension.Options) *Instal
 
 pub fn installExtension(b: *Build, options: InstallExtension.Options) *InstallExtension {
     const ext = b.addInstallExtension(options);
-    b.std_build.getInstallStep().dependOn(&ext.step);
+    b.std_build.getInstallStep().dependOn(ext.step);
     return ext;
 }
 
@@ -369,24 +373,11 @@ pub fn addInstallExtensionLibArtifact(b: *Build, artifact: *Step.Compile, name: 
     const lib_suffix = artifact.rootModuleTarget().dynamicLibSuffix();
     const plugin_name = std.fmt.allocPrint(b.std_build.allocator, "{s}{s}", .{ name, lib_suffix }) catch @panic("OOM");
 
-    // TODO: resolve paths to ensures they are canonicalized.
-
-    // Normally it is expected that the package libdir is a subdirectory of the pg_home.
-    // Unfortunately in Nix the path can be reconfigured using an environment
-    // variable, in which case the libdir is no subfolder of the Postgres
-    // installation.
-    //
-    // If that is the case we only copy the shared library to the libdir if the
-    // installation prefix is indeed the local postgres installation path.
-    // Otherwise we force the shared library to be copied to the prefix path
-    // directly (no sub folders).
-    const pg_home = b.getPGHome();
     const package_lib_dir = b.getPackageLibDir();
-    const is_deploy = std.mem.eql(u8, b.std_build.install_prefix, pg_home);
-    const target_lib_dir = if (is_deploy or std.mem.startsWith(u8, package_lib_dir, pg_home))
-        b.makeRelPath(package_lib_dir)
-    else
-        ".";
+    const relative_lib_dir = b.makeRelPath(package_lib_dir);
+    const check = b.splitLayoutCheck(relative_lib_dir);
+    // For a split layout, let Zig's --prefix-lib-dir select the destination.
+    const target_lib_dir: std.Build.InstallDir = if (check != null) .lib else .{ .custom = relative_lib_dir };
 
     const artifact_file = artifact.getEmittedBin();
     if (b.debug.extension_lib) {
@@ -395,16 +386,42 @@ pub fn addInstallExtensionLibArtifact(b: *Build, artifact: *Step.Compile, name: 
 
         std.debug.print("Configure step: install extension lib: {s} -> {s}/{s}\n", .{
             artifact_file.getDisplayName(),
-            target_lib_dir,
+            if (check != null) "--prefix-lib-dir" else relative_lib_dir,
             plugin_name,
         });
     }
 
-    return b.std_build.addInstallFileWithDir(
-        artifact_file,
-        .{ .custom = target_lib_dir },
-        plugin_name,
-    );
+    const install = b.std_build.addInstallFileWithDir(artifact_file, target_lib_dir, plugin_name);
+    if (check) |step| install.step.dependOn(step);
+    return install;
+}
+
+fn splitLayoutCheck(b: *Build, relative_lib_dir: []const u8) ?*Step {
+    if (!std.mem.eql(u8, relative_lib_dir, "..") and
+        !std.mem.startsWith(u8, relative_lib_dir, ".." ++ std.fs.path.sep_str)) return null;
+    if (b.split_layout_check) |step| return step;
+
+    // Zig resolves the prefix at execution time.
+    const check = b.std_build.addSystemCommand(&.{
+        "sh",                        "-ec",
+        \\prefix=$(realpath -m -- "$1")
+        \\pg_home=$(realpath -m -- "$3")
+        \\if [ "$prefix" = "$pg_home" ]; then
+        \\  lib_dir=$(realpath -m -- "$2")
+        \\  pkg_dir=$(realpath -m -- "$4")
+        \\  if [ "$lib_dir" != "$pkg_dir" ]; then
+        \\    printf 'PostgreSQL uses a separate module directory. Add --prefix-lib-dir "%s" to the build command.\n' "$4" >&2
+        \\    exit 1
+        \\  fi
+        \\fi
+        ,
+        "check-pgzx-install-layout",
+    });
+    check.addDirectoryArg2(.{ .relative = .{ .base = .deployed_prefix } }, .{ .make_absolute = true });
+    check.addDirectoryArg2(.{ .relative = .{ .base = .deployed_lib } }, .{ .make_absolute = true });
+    check.addArgs(&.{ b.getPGHome(), b.getPackageLibDir() });
+    b.split_layout_check = &check.step;
+    return &check.step;
 }
 
 pub fn addInstallExtensionDir(b: *Build, source_dir: []const u8) *Step.InstallDir {
@@ -429,6 +446,8 @@ pub fn installExtensionDir(b: *Build, source_dir: []const u8) void {
 pub const PGRegressOptions = struct {
     scripts: []const []const u8,
     root_dir: []const u8,
+    /// Write results separately from SQL fixtures. Defaults to root_dir.
+    output_dir: ?[]const u8 = null,
 
     db_user: ?[]const u8 = null,
     db_host: ?[]const u8 = null,
@@ -447,25 +466,17 @@ pub fn addRegress(b: *Build, options: PGRegressOptions) *Step.Run {
         "--inputdir",
         root_dir,
         "--outputdir",
-        root_dir,
+        options.output_dir orelse root_dir,
     });
 
-    if (options.db_host) |db_host| {
-        runner.addArg("--host");
-        runner.addArg(db_host);
-    }
-    if (options.db_port) |db_port| {
-        runner.addArg("--port");
-        runner.addArg(std.fmt.allocPrint(b.std_build.allocator, "{d}", .{db_port}) catch @panic("OOM"));
-    }
-    if (options.db_user) |db_user| {
-        runner.addArg("--user");
-        runner.addArg(db_user);
-    }
-    if (options.db_name) |db_name| {
-        runner.addArg("--dbname");
-        runner.addArg(db_name);
-    }
+    const version = b.runPGConfig("--version");
+    const first_digit = std.mem.findAny(u8, version, "0123456789") orelse @panic("pg_config returned no PostgreSQL version");
+    const digits = version[first_digit..];
+    const major_end = std.mem.findNone(u8, digits, "0123456789") orelse digits.len;
+    const major = std.fmt.parseInt(u16, digits[0..major_end], 10) catch @panic("invalid PostgreSQL version");
+    if (major >= 16) runner.addArgs(&.{ "--expecteddir", root_dir });
+
+    b.addConnectionArgs(runner, options);
     if (options.create_role) |create_role| {
         runner.addArg("--create-role");
         runner.addArg(create_role);
@@ -510,29 +521,16 @@ pub fn addRunTests(b: *Build, options: RunTestsOptions) *Step.Run {
         .{options.name},
     ) catch @panic("OOM");
     const psql_exe = b.getPsqlPath();
-    var runner = b.std_build.addSystemCommand(&[_][]const u8{
-        psql_exe,
-        "-c",
-        sql,
-    });
-
-    if (options.db_host) |db_host| {
-        runner.addArg("--host");
-        runner.addArg(db_host);
-    }
-    if (options.db_port) |db_port| {
-        runner.addArg("--port");
-        runner.addArg(std.fmt.allocPrint(b.std_build.allocator, "{d}", .{db_port}) catch @panic("OOM"));
-    }
-    if (options.db_user) |db_user| {
-        runner.addArg("--user");
-        runner.addArg(db_user);
-    }
-    if (options.db_name) |db_name| {
-        runner.addArg("--dbname");
-        runner.addArg(db_name);
-    }
+    const runner = b.std_build.addSystemCommand(&.{ psql_exe, "-X", "-v", "ON_ERROR_STOP=1", "-c", sql });
+    b.addConnectionArgs(runner, options);
     return runner;
+}
+
+fn addConnectionArgs(b: *Build, runner: *Step.Run, options: anytype) void {
+    if (options.db_host) |host| runner.addArgs(&.{ "--host", host });
+    if (options.db_port) |port| runner.addArgs(&.{ "--port", b.std_build.fmt("{d}", .{port}) });
+    if (options.db_user) |user| runner.addArgs(&.{ "--user", user });
+    if (options.db_name) |name| runner.addArgs(&.{ "--dbname", name });
 }
 
 fn getPath(b: *Build, path: *?[]const u8, question: []const u8, relative: bool) []const u8 {
@@ -552,6 +550,8 @@ fn makeRelPath(b: *Build, path: []const u8) []const u8 {
 }
 
 pub fn runPGConfig(b: *Build, question: []const u8) []const u8 {
+    // The configured paths depend on the current PG_CONFIG and its output.
+    b.std_build.graph.poisonCache();
     const argv = [_][]const u8{
         findPGConfig(b),
         question,
@@ -619,14 +619,12 @@ fn resolvePath(b: *Build, root_dir: []const u8, p: ?[]const u8, default: []const
     return b.std_build.pathJoin(&[_][]const u8{ root_dir, default });
 }
 
-inline fn joinSteps(b: *Build, name: []const u8, steps: anytype) Step {
-    var step = Step.init(.{
-        .id = .custom,
-        .name = name,
-        .owner = b.std_build,
-    });
-    inline for (steps) |s| {
-        step.dependOn(s);
-    }
-    return step;
+fn joinSteps(b: *Build, name: []const u8, steps: []const *Step) *Step {
+    const group = b.std_build.allocator.create(Step.TopLevel) catch @panic("OOM");
+    group.* = .{
+        .step = Step.init(.{ .tag = .top_level, .name = name, .owner = b.std_build }),
+        .description = name,
+    };
+    for (steps) |step| group.step.dependOn(step);
+    return &group.step;
 }

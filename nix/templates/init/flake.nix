@@ -5,7 +5,7 @@
   # Nix will fetch the flake and stores the hash in the flake.lock file.
   inputs = {
     # Keep nixpkgs aligned with the version used and tested by pgzx.
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
 
     # Flake parts is a library to write flakes in a more modular way similar to
     # NixOS modules.
@@ -14,7 +14,7 @@
     # pgzx flake provides us with extra tools and a supported version of the Zig compiler.
     # The flake re-exports the zig-overlay and zls flakes.
     pgzx = {
-      url = "github:xataio/pgzx";
+      url = "github:spa-28/pgzx";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };

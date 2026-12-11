@@ -30,8 +30,9 @@ pub fn build(b: *std.Build) void {
     };
 
     { // build and install extension
-        steps.install.dependOn(&proj.installExtensionLib().step);
-        steps.install.dependOn(&proj.installExtensionDir().step);
+        const metadata = proj.installExtensionDir();
+        metadata.step.dependOn(&proj.installExtensionLib().step);
+        steps.install.dependOn(&metadata.step);
     }
 
     { // check extension Zig source code only. No linkage or installation for faster development.
@@ -68,9 +69,8 @@ pub fn build(b: *std.Build) void {
             .db_port = DB_TEST_PORT,
         });
 
-        // Build and install extension before running the tests.
+        // Install only the test-enabled library before running the tests.
         psql_run_tests.step.dependOn(&proj.pgbuild.addInstallExtensionLibArtifact(lib, NAME).step);
-        psql_run_tests.step.dependOn(&proj.installExtensionLib().step);
 
         steps.unit.dependOn(&psql_run_tests.step);
     }
