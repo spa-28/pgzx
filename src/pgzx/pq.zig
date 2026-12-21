@@ -330,10 +330,13 @@ pub const Conn = struct {
         }
     }
 
+    /// Send exactly `stmt`; reject embedded NULs instead of silently truncating SQL.
     pub fn sendQuery(self: *const Self, stmt: []const u8) !void {
-        const rc = pg.PQsendQuery(self.conn, stmt);
-        if (rc == 0) {
-            pqError(@src()) catch |e| return e;
+        if (std.mem.findScalar(u8, stmt, 0) != null) return Error.SendFailed;
+        const stmt_z = try self.allocator.dupeSentinel(u8, stmt, 0);
+        defer self.allocator.free(stmt_z);
+        if (pg.PQsendQuery(self.conn, stmt_z.ptr) == 0) {
+            try pqError(@src(), self.conn);
             return Error.SendFailed;
         }
     }
@@ -363,6 +366,7 @@ pub const Conn = struct {
     pub fn tryGetCommandOk(self: *const Self) !?bool {
         while (true) {
             if (try self.getResult()) |r| {
+                defer r.deinit();
                 if (r.isError()) {
                     if (r.errorMessage()) |msg| {
                         elog.Warning(@src(), "libpq error message: {s}", .{msg});
@@ -431,29 +435,17 @@ pub const Conn = struct {
     pub fn waitReady(self: *const Self) !void {
         try intr.CheckForInterrupts();
         while (true) {
-            var wait_flag: c_int = 0;
-
-            // In case the send queue is not empty we want to be woken up when
-            // the socket is writable. This ensures that the loop can continue
-            // sending pending messages that are still enqueued in memory only.
-            const send_queue_empty = try self.flush();
-            if (!send_queue_empty) {
-                wait_flag = pg.WL_SOCKET_WRITEABLE;
-            }
-
             try self.consumeInput();
-            if (self.isBusy()) {
-                wait_flag |= pg.WL_SOCKET_READABLE;
-            }
+            const flushed = try self.flush();
+            if (!self.isBusy() and flushed) return;
 
-            if (wait_flag == 0) {
-                break;
-            }
-
-            const rc = pg.WaitLatchOrSocket(pg.MyLatch, wait_flag, self.socket(), 0, pg.PG_WAIT_EXTENSION);
-            if (checkFlag(pg.WL_POSTMASTER_DEATH, rc)) {
-                return Error.PostmasterDied;
-            }
+            // Keep reading while flushing: the server can block sending notices.
+            var events: c_int = pg.WL_LATCH_SET | pg.WL_POSTMASTER_DEATH | pg.WL_SOCKET_READABLE;
+            if (!flushed) events |= pg.WL_SOCKET_WRITEABLE;
+            const rc = try err.wrap(pg.WaitLatchOrSocket, .{
+                pg.MyLatch, events, self.socket(), 0, pg.PG_WAIT_EXTENSION,
+            });
+            if (checkFlag(pg.WL_POSTMASTER_DEATH, rc)) return Error.PostmasterDied;
             if (checkFlag(pg.WL_LATCH_SET, rc)) {
                 pg.ResetLatch(pg.MyLatch);
                 try intr.CheckForInterrupts();
@@ -915,8 +907,8 @@ fn pqError(src: std.builtin.SourceLocation, conn: ?*pg.PGconn) error{PGErrorStac
 pub const TestSuite_PQ = struct {
     const allocator = @import("mem.zig").PGCurrentContextAllocator;
 
-    fn connectForResetTest(dbname: ?[]const u8) !Conn {
-        // Only run the reconnect tests on an explicitly disposable postmaster.
+    fn connectForDisposableTest(dbname: ?[]const u8) !Conn {
+        // Cancellation and reconnect tests must run only on a disposable postmaster.
         const disposable = pg.getenv("PGZX_TEST_DISPOSABLE");
         if (disposable == null or !std.mem.eql(u8, std.mem.span(disposable), "1")) return error.SkipZigTest;
 
@@ -945,8 +937,70 @@ pub const TestSuite_PQ = struct {
         return try Conn.connectParams(allocator, params, .{ .wait = true, .check = true });
     }
 
+    pub fn testWaitReadyInterruptedWhileBusy() !void {
+        const conn = try connectForDisposableTest(null);
+        defer conn.finish();
+        try conn.setNonBlocking(true);
+
+        // Cancel this backend after it starts waiting, before the result is ready.
+        try conn.sendCommand("SELECT pg_cancel_backend($1), pg_sleep(0.05) FROM pg_sleep(0.01)", .{pg.MyProcPid});
+        try std.testing.expectError(error.PGErrorStack, conn.waitReady());
+        const error_data = pg.CopyErrorData();
+        pg.FlushErrorState();
+        defer pg.FreeErrorData(error_data);
+        try std.testing.expectEqual(pg.ERRCODE_QUERY_CANCELED, error_data.*.sqlerrcode);
+
+        try conn.waitLastCommandComplete();
+    }
+
+    pub fn testSendQueryUsesOnlySlice() !void {
+        const conn = try connectForDisposableTest(null);
+        defer conn.finish();
+        try conn.setNonBlocking(true);
+
+        try std.testing.expectError(error.SendFailed, conn.sendQuery("SELECT 1\x00/0"));
+        try conn.sendQuery("SELECT 42/0"[0.."SELECT 42".len]);
+        try std.testing.expectError(error.PGErrorStack, conn.sendQuery("SELECT 2"));
+        pg.FlushErrorState();
+
+        const result = try conn.getResultLast();
+        defer result.deinit();
+        try std.testing.expectEqualStrings("42", std.mem.span(pg.PQgetvalue(result.result, 0, 0)));
+    }
+
+    pub fn testCommandWaitClearsResults() !void {
+        const Events = struct {
+            created: usize = 0,
+            destroyed: usize = 0,
+
+            fn record(id: pg.PGEventId, _: ?*anyopaque, state: ?*anyopaque) callconv(.c) c_int {
+                const events: *@This() = @ptrCast(@alignCast(state.?));
+                switch (id) {
+                    pg.PGEVT_RESULTCREATE => events.created += 1,
+                    pg.PGEVT_RESULTDESTROY => events.destroyed += 1,
+                    else => {},
+                }
+                return 1;
+            }
+        };
+        var events: Events = .{};
+        const conn = try connectForDisposableTest(null);
+        defer conn.finish();
+        try std.testing.expect(pg.PQregisterEventProc(conn.conn, Events.record, "command_wait_test", &events) == 1);
+
+        try conn.sendCommand("SELECT 1", .{});
+        try conn.waitLastCommandComplete();
+        try std.testing.expectEqual(@as(usize, 1), events.created);
+        try std.testing.expectEqual(events.created, events.destroyed);
+
+        try conn.sendCommand("SELECT 1/0", .{});
+        try std.testing.expectError(error.OperationFailed, conn.waitCommandComplete());
+        try std.testing.expectEqual(@as(usize, 2), events.created);
+        try std.testing.expectEqual(events.created, events.destroyed);
+    }
+
     pub fn testResetWaitRetainsConnectionAfterCancel() !void {
-        const conn = try connectForResetTest(null);
+        const conn = try connectForDisposableTest(null);
         const Events = struct {
             destroyed: bool = false,
             resets: usize = 0,
@@ -986,9 +1040,9 @@ pub const TestSuite_PQ = struct {
 
     pub fn testResetWaitReportsRejectedStartup() !void {
         const fixture_db = "pgzx_reset_wait";
-        const conn = try connectForResetTest(fixture_db);
+        const conn = try connectForDisposableTest(fixture_db);
         defer conn.finish();
-        const control = try connectForResetTest(null);
+        const control = try connectForDisposableTest(null);
         defer control.finish();
 
         // Commit the change independently of the transaction running the test.

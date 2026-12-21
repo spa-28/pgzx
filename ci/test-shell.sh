@@ -57,7 +57,9 @@ chmod +x "$fixture/pg_config"
 # An old relocation left links behind. Replacing them must not modify their targets.
 ln -s share "$pg/share-link"
 ln -s ../extensions "$pg/share/extension"
-ln -s ../sql "$pg/extensions/nested"
+ln -s ../sql "$pg/share/other"
+ln -s "$pg/sql" "$pg/extensions/nested"
+ln -s missing.control "$pg/extensions/dangling.control"
 ln -s sub/test.sql "$pg/sql/alias.sql"
 ln -s missing.sql "$pg/sql/dangling.sql"
 printf 'original\n' >"$pg/extensions/test.control"
@@ -72,6 +74,7 @@ for run in initial restart; do
 	isolated pglocal "$fixture/local" >"$output" 2>&1 || fail "pglocal $run"
 	[[ $(<"$fixture/untouched/test.control") == untouched && ! -e $fixture/untouched/sub &&
 	! -e $fixture/untouched/nested ]] || fail "pglocal wrote through a prior destination link ($run)"
+	[[ -L ${dest%/*}/other && ${dest%/*}/other -ef $pg/sql ]] || fail "unrelated directory alias was changed ($run)"
 	[[ -d $dest && -z $(find "$dest" \( -type l -o ! -perm -u=w \) -print -quit) &&
 	$(<"$dest/test.control") == original && $(<"$dest/nested/alias.sql") == 'SELECT 1;' &&
 	! -e $dest/nested/dangling.sql ]] || fail "extension tree was not materialized and made writable ($run)"
@@ -80,9 +83,12 @@ for run in initial restart; do
 		printf 'local edit\n' >"$dest/nested/alias.sql"
 		rm -r -- "$dest/nested"
 		ln -s "$fixture/untouched" "$dest/nested"
+		# A real extension directory can still contain nested aliases.
+		rm "$pg/share/extension"
+		cp -a "$pg/extensions" "$pg/share/extension"
 	fi
 done
-[[ $(<"$dest/local.control") == local && ! -e $pg/extensions/local.control &&
+[[ $(<"$dest/local.control") == local && ! -e $pg/share/extension/local.control &&
 $(<"$pg/sql/sub/test.sql") == 'SELECT 1;' ]] || fail 'restart lost a local install or wrote through a source link'
 
 # Run real orchestration, one real example, and the real starter script.
@@ -120,11 +126,14 @@ case "${0##*/} $*" in
 	printf 'fixture postmaster\n' >"$2/postmaster.pid"
 	;;
 'pg_ctl -D '*'-m immediate stop' | 'pg_ctl -D '*'-m immediate -w stop')
-	rm -- "$2/postmaster.pid"
 	if [[ $2 == "$PGHOST/data" ]]; then record stop; else record starter-stop; fi
+	if [[ $FAIL_STEP == stop ]]; then exit 1; fi
+	rm -- "$2/postmaster.pid"
 	;;
 "zig build -freference-trace -p $PG_HOME install-unit") record install-unit ;;
 "zig build -freference-trace -p $PG_HOME -Dtest-socket=$PGHOST unit") ;;
+"zig build -freference-trace -p $PG_HOME unit") record unit ;;
+"zig build -p $PG_HOME pg_regress --verbose") record regress ;;
 "zig build -freference-trace -p $PG_HOME" | 'zig build pg_regress --verbose')
 	[[ $PWD == "$FIXTURE/work/examples/sqlfns" ]]
 	;;
@@ -136,7 +145,7 @@ case "${0##*/} $*" in
 		exit 2
 	fi
 	record starter
-	if [[ $FAIL_STARTER == yes ]]; then
+	if [[ $FAIL_STEP == starter ]]; then
 		mkdir -- "$cluster/regress"
 		printf 'fixture starter regression diff\n' >"$cluster/regress/regression.diffs"
 		exit 3
@@ -156,17 +165,33 @@ for cmd in initdb pg_ctl postgres psql zig; do
 	ln -s "$fixture/bin/pg-zig-stub" "$pg/bin/$cmd"
 done
 
+# Regression builds must replace the test-enabled library in the same prefix.
+for example in char_count_zig pghostname_zig; do
+	output=$fixture/$example.log
+	: >"$fixture/events"
+	for cmd in unit_tests regression_tests; do
+		isolated PATH="$pg/bin:$fixture/bin" "$repo/examples/$example/ci/run.sh" "$cmd" >>"$output" 2>&1 || fail "$example $cmd did not use PG_HOME"
+	done
+	[[ $(<"$fixture/events") == $'unit\nregress' ]] || fail "missing unit or regression build for $example"
+done
+
 ci_case() (
-	local version=$1 want_events=$2 fail_starter=${3:-no} status=0
+	local version=$1 want_events=$2 fail_step=${3:-} status=0
 	cd -- "$work"
 	output=$fixture/ci-$version.log
 	: >"$fixture/events"
-	isolated SERVER_VERSION="$version" FAIL_STARTER="$fail_starter" bash "$repo/ci/run.sh" >"$output" 2>&1 || status=$?
+	isolated SERVER_VERSION="$version" FAIL_STEP="$fail_step" bash "$repo/ci/run.sh" >"$output" 2>&1 || status=$?
 	[[ $(<"$fixture/events") == "$want_events" ]] || fail "wrong fixtures or missing cluster stop ($version): $(<"$fixture/events")"
+	if [[ $fail_step == stop ]]; then
+		cluster=$(tail -n 1 "$fixture/clusters")
+		[[ $status != 0 && -s $cluster/data/postmaster.pid ]] || fail 'CI ignored a failed stop or removed a live cluster'
+		grep -Fq "$cluster" "$output" || fail 'CI did not report the retained cluster'
+		return
+	fi
 	while IFS= read -r cluster; do
 		[[ ! -e $cluster ]] || fail "cluster was not removed ($version): $cluster"
 	done <"$fixture/clusters"
-	if [[ $fail_starter == yes ]]; then
+	if [[ $fail_step == starter ]]; then
 		[[ $status == 1 ]] || fail "CI did not propagate the starter failure ($version)"
 		grep -Fxq 'fixture starter regression diff' "$output" || fail "CI lost the starter diff ($version)"
 	else
@@ -175,6 +200,9 @@ ci_case() (
 )
 pg19_events=$'install-unit\npreload\nshmem\nstarter\nstarter-stop\nstop'
 ci_case 19.0-local "$pg19_events"
-ci_case 19beta2-local "$pg19_events" yes
-ci_case 18.6-local stop
+ci_case 19beta2-local "$pg19_events" starter
+preload_events=$'install-unit\npreload\nstop'
+ci_case 15.19 "$preload_events"
+ci_case 18.6-local "$preload_events"
+ci_case 18.6-local "$preload_events" stop
 printf 'Shell regressions passed\n'

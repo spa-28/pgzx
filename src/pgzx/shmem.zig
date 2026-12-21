@@ -11,8 +11,13 @@ pub inline fn registerHooks(comptime T: anytype) void {
     }
 }
 
-pub inline fn registerSharedState(comptime T: type, shared_state: **T) void {
-    registerHooks(struct {
+/// Register one slot per state type during shared preload. The slot itself
+/// must outlive the startup hook (normally it is a module-level variable).
+pub fn registerSharedState(comptime T: type, shared_state: **T) void {
+    const Hooks = struct {
+        // PostgreSQL calls startup later, without a user-data argument.
+        var slot: ?**T = null;
+
         pub fn requestHook() void {
             if (std.meta.hasFn(T, "shmemRequest")) {
                 T.shmemRequest();
@@ -24,16 +29,18 @@ pub inline fn registerSharedState(comptime T: type, shared_state: **T) void {
         pub fn startupHook() void {
             var found = false;
             const ptr = pg.ShmemInitStruct(T.SHMEM_NAME, @sizeOf(T), &found);
-            shared_state.* = @ptrCast(@alignCast(ptr));
-            if (!found) {
-                if (std.meta.hasFn(T, "init")) {
-                    shared_state.*.* = T.init();
-                } else {
-                    shared_state.*.* = std.mem.zeroes(T);
-                }
-            }
+            const state: *T = @ptrCast(@alignCast(ptr));
+            slot.?.* = state;
+            if (!found) state.* = if (std.meta.hasFn(T, "init")) T.init() else std.mem.zeroes(T);
         }
-    });
+    };
+    if (Hooks.slot) |slot| {
+        if (slot != shared_state)
+            @import("elog.zig").ErrorThrow(@src(), "shared state {s} already has a registered slot", .{T.SHMEM_NAME});
+        return;
+    }
+    Hooks.slot = shared_state;
+    registerHooks(Hooks);
 }
 
 pub inline fn registerRequestHook(f: anytype) void {

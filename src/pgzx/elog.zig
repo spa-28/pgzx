@@ -166,10 +166,8 @@ fn FmtMessage(comptime msgtype: anytype, comptime fmt: []const u8, comptime Args
         pub inline fn call(self: @This()) void {
             var memctx = mem.getErrorContextThrowOOM();
 
-            //@compileLog("FmtMessage:", fmt, self.args);
-
             const msg = std.fmt.allocPrintSentinel(memctx.allocator(), fmt, self.args, 0) catch unreachable();
-            _ = msgtype(msg.ptr);
+            _ = msgtype("%s", msg.ptr);
         }
     };
 }
@@ -678,7 +676,7 @@ pub const TestSuite_Elog = struct {
     pub fn testErrsaveWithoutContext() !void {
         errsaveNoJump(@src(), null, .{
             errcode(pg.ERRCODE_INVALID_TEXT_REPRESENTATION),
-            errmsg("error without a soft-error context", .{}),
+            errmsg("bad pattern: {s}", .{"a%%b"}),
         }) catch |caught| {
             const error_data = copyAndFlushTestErrorData();
             if (error_data == null) return error.MissingErrorData;
@@ -686,7 +684,7 @@ pub const TestSuite_Elog = struct {
 
             try std.testing.expectEqual(error.PGErrorStack, caught);
             try std.testing.expectEqual(pg.ERRCODE_INVALID_TEXT_REPRESENTATION, error_data.*.sqlerrcode);
-            try std.testing.expectEqualStrings("error without a soft-error context", std.mem.span(error_data.*.message));
+            try std.testing.expectEqualStrings("bad pattern: a%%b", std.mem.span(error_data.*.message));
             return;
         };
         return error.ExpectedPostgresError;

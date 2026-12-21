@@ -14,6 +14,12 @@ options: struct {
 },
 debug: DebugOptions,
 split_layout_check: ?*Step = null,
+// Each Project owns a Build shared by its value copies. Only pair Project
+// installs; the standalone SQL helpers must not require a library directory.
+project_install: union(enum) {
+    pending_dirs: std.ArrayList(*Step),
+    checked: *Step,
+} = .{ .pending_dirs = .empty },
 
 modules: struct {
     builder: *Build = undefined,
@@ -130,11 +136,25 @@ pub const Project = struct {
     }
 
     pub fn installExtensionLib(proj: Project) *Step.InstallFile {
-        return proj.pgbuild.addInstallExtensionLibArtifact(proj.extensionLib(), proj.config.name);
+        const b = proj.pgbuild;
+        const lib = b.addInstallExtensionLibArtifact(proj.extensionLib(), proj.config.name);
+        if (b.split_layout_check) |check| {
+            if (b.project_install == .pending_dirs) {
+                for (b.project_install.pending_dirs.items) |dir| dir.dependOn(check);
+                b.project_install = .{ .checked = check };
+            }
+        }
+        return lib;
     }
 
     pub fn installExtensionDir(proj: Project) *Step.InstallDir {
-        return proj.pgbuild.addInstallExtensionDir(proj.config.extension_dir.?);
+        const b = proj.pgbuild;
+        const dir = b.addInstallExtensionDir(proj.config.extension_dir.?);
+        switch (b.project_install) {
+            .pending_dirs => |*dirs| dirs.append(proj.build.allocator, &dir.step) catch @panic("OOM"),
+            .checked => |check| dir.step.dependOn(check),
+        }
+        return dir;
     }
 
     pub fn addOptions(proj: *Project, module_name: []const u8, options: *Step.Options) void {
@@ -218,16 +238,13 @@ pub const InstallExtension = struct {
             resolvePath(b, root_dir, options.extension_dir, "extension") orelse @panic("root_dir or extension_dir"),
         );
         const install_lib = b.addInstallExtensionLibArtifact(lib, options.name);
-        // If the library needs a split-layout check, neither install may write before it passes.
-        if (b.split_layout_check) |check| extension_dir.step.dependOn(check);
+        // Use the last install as the completion handle, not a public CLI step.
+        extension_dir.step.dependOn(&install_lib.step);
 
         const install_ext = b.std_build.allocator.create(InstallExtension) catch @panic("OOM");
         install_ext.* = .{
             .lib = lib,
-            .step = b.joinSteps("install_extension", &.{
-                &install_lib.step,
-                &extension_dir.step,
-            }),
+            .step = &extension_dir.step,
             .extension_dir = extension_dir,
         };
         return install_ext;
@@ -468,6 +485,8 @@ pub fn addRegress(b: *Build, options: PGRegressOptions) *Step.Run {
         "--outputdir",
         options.output_dir orelse root_dir,
     });
+    // Resolve fixture and report paths relative to the project's build.zig.
+    runner.setCwd(b.std_build.path("."));
 
     const version = b.runPGConfig("--version");
     const first_digit = std.mem.findAny(u8, version, "0123456789") orelse @panic("pg_config returned no PostgreSQL version");
@@ -617,14 +636,4 @@ fn resolvePath(b: *Build, root_dir: []const u8, p: ?[]const u8, default: []const
         return configured_path;
     }
     return b.std_build.pathJoin(&[_][]const u8{ root_dir, default });
-}
-
-fn joinSteps(b: *Build, name: []const u8, steps: []const *Step) *Step {
-    const group = b.std_build.allocator.create(Step.TopLevel) catch @panic("OOM");
-    group.* = .{
-        .step = Step.init(.{ .tag = .top_level, .name = name, .owner = b.std_build }),
-        .description = name,
-    };
-    for (steps) |step| group.step.dependOn(step);
-    return &group.step;
 }

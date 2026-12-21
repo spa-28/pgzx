@@ -59,9 +59,15 @@ pub fn HTab(comptime Context: type) type {
             alloc: pg.HashAllocFunc = null, // memory allocator
             memctx: pg.MemoryContext = null, // memory context to use for allocations
 
-            pub fn getSharedSize(self: Options) usize {
+            /// PG15–18 only: size of the shared header and a fixed directory, not
+            /// the entries. For a full default-layout reservation use
+            /// `pg.hash_estimate_size(max_size, entrysize)` on all versions.
+            pub fn getSharedSize(self: Options) error{InvalidHashDirectory}!usize {
                 if (comptime pg.PG_VERSION_NUM >= 190000)
                     @compileError("PostgreSQL 19 removed directory sizing; use pg.hash_estimate_size with the table's maximum entry count");
+                const dir = self.dir orelse return error.InvalidHashDirectory;
+                if (dir.init_size <= 0 or dir.init_size != dir.max_dsize or
+                    dir.init_size > pg.MaxAllocHugeSize / @sizeOf(*anyopaque)) return error.InvalidHashDirectory;
                 var hctl = self.initHashCtl();
                 return pg.hash_get_shared_size(&hctl, self.initFlags());
             }
@@ -435,7 +441,32 @@ pub const TestSuite_HTab = struct {
             try std.testing.expectError(error.UnsupportedHashLayout, IntTable.init("segment sizing", 2, .{ .segment_size = 16 }));
             try std.testing.expectError(error.UnsupportedHashLayout, IntTable.initShmem("directory sizing", 2, 2, .{ .dir = .{ .init_size = 16 } }));
         } else {
-            const table = try IntTable.init("segment sizing", 2, .{ .segment_size = 16 });
+            const options: IntTable.Options = .{
+                .segment_size = 16,
+                .dir = .{ .init_size = 32, .max_dsize = 64 },
+            };
+            const flags = options.initFlags();
+            try std.testing.expect(flags & pg.HASH_SEGMENT != 0);
+            try std.testing.expect(flags & pg.HASH_DIRSIZE != 0);
+            const ctl = options.initHashCtl();
+            try std.testing.expectEqual(16, ctl.ssize);
+            try std.testing.expectEqual(32, ctl.dsize);
+            try std.testing.expectEqual(64, ctl.max_dsize);
+
+            for ([_]IntTable.Options{
+                .{},
+                options,
+                .{ .dir = .{ .init_size = 16 } },
+                .{ .dir = .{ .init_size = 0, .max_dsize = 0 } },
+                .{ .dir = .{ .init_size = std.math.maxInt(isize), .max_dsize = std.math.maxInt(isize) } },
+            }) |invalid| {
+                try std.testing.expectError(error.InvalidHashDirectory, invalid.getSharedSize());
+            }
+            const small: IntTable.Options = .{ .dir = .{ .init_size = 16, .max_dsize = 16 } };
+            const large: IntTable.Options = .{ .dir = .{ .init_size = 32, .max_dsize = 32 } };
+            try std.testing.expectEqual(16 * @sizeOf(*anyopaque), try large.getSharedSize() - try small.getSharedSize());
+
+            const table = try IntTable.init("custom layout", 2, options);
             defer table.deinit();
             try std.testing.expectEqual(@as(usize, 0), table.count());
         }

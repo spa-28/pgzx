@@ -1,3 +1,4 @@
+const std = @import("std");
 const pgzx = @import("../pgzx.zig");
 const pg = pgzx.pg;
 
@@ -34,7 +35,13 @@ pub fn write(value: i32) !void {
     const lock = &pg.GetNamedLWLockTranche(name)[0].lock;
     _ = pg.LWLockAcquire(lock, pg.LW_EXCLUSIVE);
     defer pg.LWLockRelease(lock);
-    try table.put(&key, value);
+    // A one-entry table would also pass a single-key create/attach test.
+    for (0..capacity) |i| {
+        const k: u32 = key + @as(u32, @intCast(i));
+        try table.put(&k, value);
+    }
+    const extra: u32 = key + capacity;
+    try std.testing.expectError(error.OutOfMemory, table.put(&extra, value));
 }
 
 pub fn read() !i32 {
@@ -44,6 +51,8 @@ pub fn read() !i32 {
     defer pg.LWLockRelease(lock);
     // Attach once per reader backend instead of using the inherited startup handle.
     if (reader_table == null) reader_table = try openTable();
-    const entry = reader_table.?.getEntry(&key) orelse return error.SharedHashEntryMissing;
+    try std.testing.expectEqual(capacity, reader_table.?.count());
+    const last: u32 = key + capacity - 1;
+    const entry = reader_table.?.getEntry(&last) orelse return error.SharedHashEntryMissing;
     return entry.ptr.value;
 }

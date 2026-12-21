@@ -92,6 +92,9 @@ pub fn build(b: *std.Build) void {
         const tool_module = b.createModule(.{
             .root_source_file = b.path("./tools/gennodetags/main.zig"),
             .target = b.graph.host,
+            // Reflected externs (e.g. MainLWLockArray) would otherwise appear as
+            // unresolved references in the host tool's debug info, not its code.
+            .strip = true,
             .link_libc = true,
         });
         // The generator only reflects on declarations, not the PostgreSQL libraries.

@@ -25,6 +25,7 @@ pub const StringHashTable = collections.htab.StringHashTable;
 pub const KVHashTable = collections.htab.KVHashTable;
 
 pub const datum = @import("pgzx/datum.zig");
+pub const sql = @import("pgzx/sql.zig");
 
 pub const elog = @import("pgzx/elog.zig");
 
@@ -40,7 +41,8 @@ pub const PG_FUNCTION_V1 = fmgr.PG_FUNCTION_V1;
 pub const PG_FUNCTION_INFO_V1 = fmgr.PG_FUNCTION_INFO_V1;
 pub const PG_EXPORT = fmgr.PG_EXPORT;
 
-pub const lwlock = @import("pgzx/lwlock.zig");
+/// System locks from the selected PostgreSQL headers, e.g. lwlock.AddinShmemInit().
+pub const lwlock = @import("pgzx/lwlock.zig").System;
 pub const mem = @import("pgzx/mem.zig");
 pub const pq = @import("pgzx/pq.zig");
 pub const shmem = @import("pgzx/shmem.zig");

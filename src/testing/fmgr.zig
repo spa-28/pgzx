@@ -23,12 +23,24 @@ const LegacyResult = struct {
     }
 };
 
-pub fn required(value: i32) LegacyResult {
-    return .{ .value = value };
+pub fn required(value: LegacyResult) LegacyResult {
+    return value;
 }
 
 comptime {
     pgzx.PG_FUNCTION_V1("pgzx_test_fmgr_optional_legacy", optionalLegacy);
+    pgzx.PG_FUNCTION_V1("pgzx_test_fmgr_probe_in", probeIn);
+    pgzx.PG_FUNCTION_V1("pgzx_test_fmgr_probe_out", probeOut);
+}
+
+fn probeIn(_: pg.FunctionCallInfo) pg.Datum {
+    return 42;
+}
+
+fn probeOut(value: pg.Datum) ![]const u8 {
+    if (value != 42) return error.UnexpectedProbeValue;
+    // The declared cstring result must select sliceToDatumCString even without a call expression.
+    return "42";
 }
 
 fn optionalLegacy(value: ?LegacyResult) ?LegacyResult {

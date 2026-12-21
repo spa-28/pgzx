@@ -195,6 +195,13 @@ pub fn findConv(comptime T: type) type {
     };
 }
 
+/// SimpleConv ignores OIDs, and OptConv forwards them only if its child can use them.
+pub fn needsOid(comptime T: type, comptime direction: enum { from, to }) bool {
+    if (@typeInfo(T) == .optional) return needsOid(@typeInfo(T).optional.child, direction);
+    if (T == void or meta.isPrimitive(T)) return false;
+    return @hasDecl(findConv(T), if (direction == .from) "fromNullableDatumWithOID" else "toNullableDatumWithOID");
+}
+
 inline fn isConv(comptime T: type) bool {
     // we require T to be a struct with the following fields:
     // Type: type
@@ -346,7 +353,8 @@ pub fn sliceToDatumStringLike(slice: []const u8, oid: pg.Oid) !pg.Datum {
 
 pub fn sliceToDatumChar(slice: []const u8) !pg.Datum {
     if (slice.len != 1) return err.PGError.StringLengthMismatch;
-    return pg.CharGetDatum(slice[0]);
+    // translate-c maps plain C char to u8 even on signed-char targets.
+    return if (pg.CHAR_MIN < 0) int8GetDatum(@bitCast(slice[0])) else slice[0];
 }
 
 pub fn sliceToDatumName(slice: []const u8) !pg.Datum {
@@ -432,9 +440,10 @@ pub const TestSuite_Datum = struct {
         const text_datum = try toNullableDatumWithOID(text, pg.TEXTOID);
         try std.testing.expectEqualStrings(text, try fromNullableDatumWithOID([:0]const u8, text_datum, pg.TEXTOID));
 
-        const char: [:0]const u8 = "Z";
+        const char: [:0]const u8 = "\xff";
+        const native = pg.DirectFunctionCall1Coll(pg.charin, pg.InvalidOid, @intFromPtr(char.ptr));
         const char_datum = try toNullableDatumWithOID(char, pg.CHAROID);
-        try std.testing.expectEqual(pg.CharGetDatum('Z'), char_datum.value);
+        try std.testing.expectEqual(native, char_datum.value);
         try std.testing.expectEqualStrings(char, try fromNullableDatumWithOID([:0]const u8, char_datum, pg.CHAROID));
         try std.testing.expectError(
             err.PGError.StringLengthMismatch,

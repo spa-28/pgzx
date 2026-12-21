@@ -69,6 +69,9 @@ fn allocInContext(context: pg.MemoryContext, len: usize, ptr_align: std.mem.Alig
 
     // PG15 lacks an aligned allocation API. PG16+ requires alignment below 128 MiB.
     if (comptime pg.PG_VERSION_NUM < 160000) return null;
+    // Aligned allocations add padding. A slab only accepts its exact chunk
+    // size and raises ERROR for any other size, even with MCXT_ALLOC_NO_OOM.
+    if (context.*.type == pg.T_SlabContext) return null;
     if (alignment >= 128 * 1024 * 1024) return null;
 
     // Reserve space for PostgreSQL's redirect chunk header and optional debug sentinel.
@@ -465,11 +468,17 @@ pub const TestSuite_Mem = struct {
         try std.testing.expect(pg.CurrentMemoryContext == old_current);
     }
 
-    pub fn testAPI_creaetSlabContext() !void {
-        var memctx = try createSlabContext("testSlabContext", .{
-            .chunk_size = 16,
-        });
-        memctx.deinit();
+    pub fn testSlabRejectsOverAlignment() !void {
+        var slab = try createTempSlab("testSlabContext", .{ .parent = pg.CurrentMemoryContext, .chunk_size = 32 });
+        defer slab.deinit();
+
+        const alignment = comptime std.mem.Alignment.fromByteUnits(2 * pg.MAXIMUM_ALIGNOF);
+        for ([_]std.mem.Allocator{ slab.allocator(), PGCurrentContextAllocator }) |allocator| {
+            try std.testing.expectError(error.OutOfMemory, allocator.alignedAlloc(u8, alignment, 32));
+            const buf = try allocator.alloc(u8, 32);
+            defer allocator.free(buf);
+            try std.testing.expectEqual(slab.context(), pg.GetMemoryChunkContext(buf.ptr));
+        }
     }
 
     pub fn testAPI_createTempSlabContext() !void {

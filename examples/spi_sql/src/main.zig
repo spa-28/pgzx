@@ -15,13 +15,13 @@ comptime {
 const SCHEMA_NAME = "spi_sql";
 const TABLE_NAME = SCHEMA_NAME ++ ".tbl";
 
-fn query_by_id(id: u32) ![]const u8 {
+fn query_by_id(id: i32) ![]const u8 {
     const QUERY = "SELECT value FROM " ++ TABLE_NAME ++ " WHERE id = $1";
 
-    try pgzx.spi.connect();
+    const session = try pgzx.spi.connect();
     defer pgzx.spi.finish();
 
-    var rows = try pgzx.spi.query(QUERY, .{
+    var rows = try session.query(QUERY, .{
         .limit = 1,
         .args = .{
             .types = &[_]pg.Oid{pg.INT4OID},
@@ -39,21 +39,19 @@ fn query_by_id(id: u32) ![]const u8 {
     return value;
 }
 
-fn query_by_value(value: []const u8) !u32 {
+fn query_by_value(value: []const u8) !i32 {
     const QUERY = "SELECT id FROM " ++ TABLE_NAME ++ " WHERE value = $1";
 
-    try pgzx.spi.connect();
+    const session = try pgzx.spi.connect();
     defer pgzx.spi.finish();
 
-    // Use `RowsOf` to implicitey scan the result without having to declare temporary variables.
-
-    var rows = pgzx.spi.RowsOf(u32).init(try pgzx.spi.query(QUERY, .{
+    var rows = try session.queryTyped(i32, QUERY, .{
         .limit = 1,
         .args = .{
             .types = &[_]pg.Oid{pg.TEXTOID},
             .values = &[_]pg.NullableDatum{try pgzx.datum.toNullableDatum(value)},
         },
-    }));
+    });
     defer rows.deinit();
 
     if (try rows.next()) |id| {
@@ -62,13 +60,13 @@ fn query_by_value(value: []const u8) !u32 {
     return pgzx.elog.Error(@src(), "Value '{s}' not found", .{value});
 }
 
-fn ins_value(id: u32, value: []const u8) !u32 {
+fn ins_value(id: i32, value: []const u8) !i32 {
     const STMT = "INSERT INTO " ++ TABLE_NAME ++ " (id, value) VALUES ($1, $2) RETURNING id";
 
-    try pgzx.spi.connect();
+    const session = try pgzx.spi.connect();
     defer pgzx.spi.finish();
 
-    var rows = pgzx.spi.RowsOf(u32).init(try pgzx.spi.query(STMT, .{
+    var rows = try session.queryTyped(i32, STMT, .{
         .args = .{
             .types = &[_]pg.Oid{
                 pg.INT4OID,
@@ -79,7 +77,7 @@ fn ins_value(id: u32, value: []const u8) !u32 {
                 try pgzx.datum.toNullableDatum(value),
             },
         },
-    }));
+    });
     defer rows.deinit();
 
     if (try rows.next()) |ret_id| {
@@ -91,14 +89,14 @@ fn ins_value(id: u32, value: []const u8) !u32 {
 fn test_iter() !void {
     const QUERY = "SELECT id, value FROM " ++ TABLE_NAME;
     const Record = struct {
-        id: u32,
+        id: i32,
         value: []const u8,
     };
 
-    try pgzx.spi.connect();
+    const session = try pgzx.spi.connect();
     defer pgzx.spi.finish();
 
-    var rows = try pgzx.spi.query(QUERY, .{});
+    var rows = try session.query(QUERY, .{});
     defer rows.deinit();
 
     while (rows.next()) {
@@ -112,14 +110,14 @@ fn test_iter() !void {
 fn test_rows_of() !void {
     const QUERY = "SELECT id, value FROM " ++ TABLE_NAME;
     const Record = struct {
-        id: u32,
+        id: i32,
         value: []const u8,
     };
 
-    try pgzx.spi.connect();
+    const session = try pgzx.spi.connect();
     defer pgzx.spi.finish();
 
-    var rows = pgzx.spi.RowsOf(Record).init(try pgzx.spi.query(QUERY, .{}));
+    var rows = try session.queryTyped(Record, QUERY, .{});
     defer rows.deinit();
 
     while (try rows.next()) |rec| {

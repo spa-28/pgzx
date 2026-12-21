@@ -85,6 +85,20 @@ pub fn main(init: std.process.Init) !void {
         \\
     );
 
+    // translate-c turns the server's named LWLock macros into inline functions.
+    // Keep ordinary, addressable pgzx accessors without embedding slot numbers.
+    try buf.appendSlice(arena, "pub const LWLocks = struct {\n");
+    inline for (names) |name| {
+        if (comptime std.mem.endsWith(u8, name, "Lock") and
+            @TypeOf(@field(pg, name)) == @TypeOf(pg.AddinShmemInitLock))
+        {
+            try buf.print(arena, "pub fn {s}() *pg.LWLock {{ return pg.{s}(); }}\n", .{ name[0 .. name.len - 4], name });
+        }
+    }
+    if (@hasDecl(pg, "WaitEventCustomLock") and !@hasDecl(pg, "WaitEventExtensionLock"))
+        try buf.appendSlice(arena, "pub const WaitEventExtension = WaitEventCustom;\n");
+    try buf.appendSlice(arena, "};\n");
+
     try std.Io.Dir.cwd().writeFile(init.io, .{
         .sub_path = args[1],
         .data = buf.items,

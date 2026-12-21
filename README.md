@@ -132,6 +132,8 @@ Growth stays in `memctx` even if a different context is current. Choose a parent
 
 With the default allocation flags, alignment above PostgreSQL's `MAXIMUM_ALIGNOF` requires both headers and a running server from PostgreSQL 16.15+, 17.11+, 18.5+, or a final PostgreSQL 19 release. On older releases and PostgreSQL 19 prereleases, those requests return Zig's `error.OutOfMemory` without raising a PostgreSQL error. Starting with PostgreSQL 16, a memory context allocator created with `.flags = 0` can request higher alignment on these builds, but allocation failure may raise PostgreSQL `ERROR` instead. PostgreSQL 15 does not support higher alignment.
 
+Slab contexts require allocations of exactly `chunk_size` bytes. pgzx rejects alignment above `MAXIMUM_ALIGNOF` on slabs regardless of flags or PostgreSQL version, because PostgreSQL would add padding to the requested size. Use an AllocSet for over-aligned or growable buffers.
+
 Use `PGCurrentContextAllocator` for scratch data scoped to the current context. Call its `remap` directly to grow an existing buffer in its original context or get `null` with the old buffer intact. In contrast, Zig's `realloc` may retry a failed remap by allocating in the current context.
 
 For PostgreSQL's native behavior, call `pgzx.pg.repalloc` explicitly on a live PostgreSQL allocation. Use the returned pointer: the address can change, but the owning context does not. Unlike direct `remap`, native `repalloc` raises PostgreSQL `ERROR` on allocation failure.
@@ -147,15 +149,44 @@ It's also possible to register a callback for when the memory context is destroy
 
 ### Function manager
 
-pgzx has utilities for registering functions, written in Zig, that are then available to call over SQL. This is done, for example, via the [PG_FUNCTION_V1][docs_PG_FUNCTION_V1] function:
+For raw ABI control, use `PG_FUNCTION_INFO_V1` with a C-ABI callback taking `pgzx.pg.FunctionCallInfo` and returning `pgzx.pg.Datum`. Existing [PG_FUNCTION_V1][docs_PG_FUNCTION_V1] and `PG_EXPORT` registrations retain their legacy converters; they do not opt into the typed SQL contract.
 
-```
+For checked scalar arguments and results, register explicitly with `pgzx.sql.function`:
+
+```zig
 comptime {
-    pgzx.PG_FUNCTION_V1("my_function", myFunction);
+    pgzx.sql.function("my_function", myFunction);
+}
+
+fn myFunction(value: ?i32) ?i32 {
+    return value;
 }
 ```
 
-The parameters are received from Postgres serialized, but pgzx automatically deserializes them into Zig types.
+The typed path maps PostgreSQL `integer` (`int4`) to `i32`, `text` to `[]const u8`, `bytea` to `pgzx.sql.Bytea`, and `uuid` to `pgzx.sql.Uuid`. Use the explicit `sql.Oid`, `sql.Char`, `sql.Name`, and `sql.CString` wrappers for the other named types, not unsigned integers, raw `pg.Datum`, or sentinel-slice aliases. `?T` represents SQL NULL; a non-optional argument rejects NULL.
+
+To migrate a legacy registration, replace its `PG_FUNCTION_V1` call with `sql.function` and use the explicit supported types in its callback. Keep handwritten `CREATE FUNCTION` declarations aligned with those types; optional arguments require `CALLED ON NULL INPUT`, not `STRICT`. `sql.signature` provides metadata only: pgzx does not generate DDL or change installed SQL signatures, privileges, or defaults. Leave low-level ABI callbacks on the raw path.
+
+### SPI queries and ownership
+
+Replace free `spi.query` / `spi.queryTyped` calls with `Session.query` / `Session.queryTyped`. `spi.connect()` now returns the session, which captures the caller's current memory context **before** entering SPI. For example, return a safe copy rather than a view into a freed result:
+
+```zig
+fn readLabel() ![]const u8 {
+    const s = try pgzx.spi.connect();
+    defer pgzx.spi.finish();
+    var rows = try s.query("SELECT 'ready'::text", .{});
+    defer rows.deinit();
+    if (!rows.next()) return error.NoRows;
+    return try rows.get([]const u8, 1);
+}
+```
+
+Register cleanup in this order so Zig's reverse-order `defer` runs `rows.deinit()` **before** `spi.finish()`. Finish nested SPI frames in stack order: open a child session for nested queries, deinitialize its rows and finish it before querying through the parent session again. Parent rows can still be read while a child frame is active; their copy destination remains the parent's captured caller context. Do not query through a session whose frame is not on top, or access rows after their frame is finished. Deinitializing rows releases their tuple table and borrowed scratch and makes the iterator inert.
+
+Columns are **one-based**: use `rows.get(i32, 1)` for an `int4` first column, not `i64`. Call `rows.next()` before reading: `false` means no row, whereas `(try rows.get(?i32, 1)) == null` means a present row contains SQL NULL. A non-optional read of NULL returns `error.UnexpectedNullValue`; a type mismatch returns `error.SqlTypeMismatch`, and a missing column returns `error.SPINoAttribute`, not NULL. With `queryTyped(?T, ...)`, the outer optional returned by `next()` distinguishes no row from the inner SQL NULL.
+
+`rows.get` copies reference-backed values into the session's captured caller context. The returned text above survives both `rows.deinit()` and this `finish()`, **not** a later reset or deletion of that caller context. Choose a caller context that outlives the returned data; a child session's caller may itself be an outer SPI frame. `rows.getBorrowed` returns row-scoped views that must not escape the current row: they expire at the next `next()` call (including EOF) or `deinit()`. Keep the `Rows` value in place after borrowing. Detoasting may allocate, so borrowed reads do not promise zero allocations. These are materialized SPI results, not cursor streaming.
 
 ### Testing your extension
 
@@ -165,7 +196,7 @@ pgzx provides two types of automatic tests: pg_regress tests and unit tests. The
 zig build pg_regress
 ```
 
-Under the hood, this calls the `pg_regress` tool from the Postgres build.
+Under the hood, this calls the `pg_regress` tool from the Postgres build. Relative fixture and output paths are resolved from the directory containing the project's `build.zig`, even when you invoke Zig from a subdirectory.
 
 For unit tests, we would like to run tests in a Postgres instance, so that the unit tests compile in the same environment as the tested code, and so that the tests can call Postgres APIs. In order to do this, pgzx registers a custom `run_tests` function via the Function manager. This function can be called from SQL (`SELECT run_tests();`) and it will run the unit tests.
 
@@ -197,22 +228,28 @@ To run pgzx's unit and regression tests, use `./ci/run.sh` after selecting and p
 zig build unit -p "$PG_HOME" -Dtest-socket="$PGHOST"
 ```
 
-The target installs the test extension, calls `SELECT run_tests();`, and runs the SQL regressions in a dedicated database that `pg_regress` recreates. Do not point it at a shared PostgreSQL instance. To include the libpq reconnect tests in a manual run, start the disposable postmaster with `PGZX_TEST_DISPOSABLE=1` in its environment and create a `pgzx_reset_wait` fixture database. `./ci/run.sh` does both automatically.
+The target installs the test extension, calls `SELECT run_tests();`, and runs the SQL regressions in a dedicated database that `pg_regress` recreates. Do not point it at a shared PostgreSQL instance. To include the libpq tests for asynchronous commands, cancellation and reconnection in a manual run, start the disposable postmaster with `PGZX_TEST_DISPOSABLE=1` in its environment and create a `pgzx_reset_wait` fixture database. For shared state tests, run `zig build install-unit -p "$PG_HOME"` before starting the server and preload `pgzx_unit` via `shared_preload_libraries`. `./ci/run.sh` prepares all of these fixtures automatically.
 
 ## Status/Roadmap
 
 pgzx is currently under heavy development by the [Xata](https://xata.io) team. If you want to try Zig for writing PostgreSQL extensions, it is easier with pgzx than without, but expect breaking changes and potential instability. If you need help, join us on the [Xata discord](https://xata.io/discord).
 
-CI uses Zig 0.17.1. PostgreSQL versions in the support roadmap:
+The project supports Zig 0.17.1 on Linux. PostgreSQL version support:
 
 - PostgreSQL 14 — end of upstream support; not supported by pgzx.
-- [x] PostgreSQL 15 — tested in CI.
-- [x] PostgreSQL 16 — tested in CI.
-- [x] PostgreSQL 17 — tested in CI.
-- [x] PostgreSQL 18 — tested in CI; default Nix development shell.
-- [x] PostgreSQL 19 — tested in CI.
+- [x] PostgreSQL 15 — supported.
+- [x] PostgreSQL 16 — supported.
+- [x] PostgreSQL 17 — supported.
+- [x] PostgreSQL 18 — supported; default Nix development shell.
+- [x] PostgreSQL 19 — supported.
+
+`pgzx.lwlock` exposes the system locks available in the selected server headers. For example, `pgzx.lwlock.AddinShmemInit()` returns `*pg.LWLock`. Use `@hasDecl(pgzx.lwlock, "ShmemIndex")` for version-dependent locks: `ShmemIndex` is absent on PG19. `WaitEventExtension` remains an alias of `WaitEventCustom` on PG17–19.
+
+Call `pgzx.shmem.registerSharedState(State, &state)` during shared preload with a persistent pointer slot (`var state: *State = undefined;` at module scope). The address can be selected at runtime. Registering the same slot again is harmless; a different slot for the same type raises a PostgreSQL error.
 
 On PostgreSQL 19, omit `HTab.Options.segment_size` and `dir`: PostgreSQL now chooses the internal hash layout, and pgzx rejects those options with `UnsupportedHashLayout`. For shared hash tables, `initShmem` uses `max_size` as the capacity; a separate `init_size` only applies on PostgreSQL 15–18.
+
+To reserve space for a default-layout shared table on PostgreSQL 15–19, use `pg.hash_estimate_size(max_size, @sizeOf(Table.Entry))`. On PostgreSQL 15–18, `try options.getSharedSize()` counts only the header and directory, not the entries. It now returns `error.InvalidHashDirectory` for missing, variable, nonpositive or oversized directories. Set `dir.init_size` and `dir.max_dsize` to the same positive value for a fixed directory.
 
 * Utilities
   * [x] Logging
@@ -352,12 +389,12 @@ pg_home=$(dirname -- "$(pg_config --bindir)")
 zig build -p "$pg_home" --prefix-lib-dir "$(pg_config --pkglibdir)"
 ```
 
-With a separate staging prefix, Zig keeps the modules under that prefix's `lib/` by default.
+With a separate staging prefix, Zig keeps the modules under that prefix's `lib/` by default. When a `Project` registers both `installExtensionLib()` and `installExtensionDir()`, both steps check the module destination before copying files. For an independent SQL-only target, use `proj.pgbuild.addInstallExtensionDir("extension")` instead.
 
-The sample extension also supports `pg_regress` testing:
+Run the sample extension's `pg_regress` tests only on a disposable server: `pg_regress` recreates its test database. Set `PGHOST` to the private socket directory and use the same installation prefix as the unit tests so the normal library replaces the test build:
 
 ```
-$ zig build pg_regress --verbose
+$ zig build -p "$PG_HOME" pg_regress --verbose
 # using postmaster on Unix socket, port 5432
 ok 1         - char_count_test                            10 ms
 1..1

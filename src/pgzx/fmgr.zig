@@ -109,6 +109,23 @@ inline fn genFnCall(comptime f: anytype) type {
 pub const Arg = args.Arg;
 pub const ArgType = args.ArgType;
 
+fn resultOid(flinfo: [*c]pg.FmgrInfo) pg.Oid {
+    if (flinfo == null) return pg.InvalidOid;
+    // Like get_call_expr_argtype, only inspect call expressions. For type I/O
+    // fn_expr can describe the enclosing coercion or even be a JsonReturning.
+    if (flinfo.*.fn_expr != null) switch (flinfo.*.fn_expr.*.type) {
+        pg.T_FuncExpr,
+        pg.T_OpExpr,
+        pg.T_DistinctExpr,
+        pg.T_ScalarArrayOpExpr,
+        pg.T_NullIfExpr,
+        pg.T_WindowFunc,
+        => return pg.get_fn_expr_rettype(flinfo),
+        else => {},
+    };
+    return if (flinfo.*.fn_oid != pg.InvalidOid) pg.get_func_rettype(flinfo.*.fn_oid) else pg.InvalidOid;
+}
+
 pub inline fn pgCall(
     comptime src: std.builtin.SourceLocation,
     comptime impl: anytype,
@@ -133,8 +150,8 @@ pub inline fn pgCall(
     };
 
     const result_conv = comptime datum.findConv(@TypeOf(value));
-    const nullable_datum = (if (comptime @hasDecl(result_conv, "toNullableDatumWithOID"))
-        result_conv.toNullableDatumWithOID(value, pg.get_fn_expr_rettype(fcinfo.*.flinfo))
+    const nullable_datum = (if (comptime datum.needsOid(@TypeOf(value), .to))
+        result_conv.toNullableDatumWithOID(value, resultOid(fcinfo.*.flinfo))
     else
         result_conv.toNullableDatum(value)) catch |e| elog.throwAsPostgresError(src, e);
     if (nullable_datum.isnull) {

@@ -111,6 +111,7 @@
 #include "nodes/lockoptions.h"
 #if PG_VERSION_NUM >= 160000
 #include "nodes/miscnodes.h"
+#include "nodes/multibitmapset.h"
 #endif
 #include "nodes/makefuncs.h"
 #include "nodes/memnodes.h"
@@ -182,6 +183,9 @@
 #include "utils/hsearch.h"
 #include "utils/datetime.h"
 #include "utils/guc.h"
+#if PG_VERSION_NUM >= 160000
+#include "utils/guc_hooks.h"
+#endif
 #include "utils/guc_tables.h"
 #include "utils/memutils.h"
 #include "utils/pg_rusage.h"

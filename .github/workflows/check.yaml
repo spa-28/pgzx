@@ -51,5 +51,9 @@ jobs:
         run: nix develop ".#pg${{ matrix.postgres }}" --command -- true
       - name: Create local PostgreSQL installation
         run: nix develop ".#pg${{ matrix.postgres }}" --command -- ./ci/setup.sh
+      - name: Verify selected PostgreSQL major
+        run: nix develop ".#pg${{ matrix.postgres }}" --command -- bash -euc '[[ "$(pg_config --version)" =~ ^PostgreSQL[[:space:]]${{ matrix.postgres }}([^0-9]|$) ]]'
+      - name: Verify typed SQL declarations from a standalone extension
+        run: nix develop ".#pg${{ matrix.postgres }}" --command -- bash ci/test-sql-api.sh
       - name: Build and run tests
         run: nix develop ".#pg${{ matrix.postgres }}" --command -- ./ci/run.sh
