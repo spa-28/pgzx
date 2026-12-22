@@ -2,13 +2,13 @@
 set -euo pipefail
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-fixture=$(mktemp -d /tmp/pgzx-shell.XXXXXXXX)
+fixture=$(mktemp -d "${TMPDIR:-/tmp}/pgzx-shell.XXXXXXXX")
 cleanup() {
 	# If a regression skips cleanup, remove only directories created by this run.
 	if [[ -f $fixture/clusters ]]; then
 		while IFS= read -r cluster; do
 			case $cluster in
-				/tmp/pgzx.???????? | /tmp/pgzx-extension.????????) rm -rf -- "$cluster" ;;
+				"$fixture"/pgzx.???????? | "$fixture"/pgzx-extension.????????) rm -rf -- "$cluster" ;;
 			esac
 		done <"$fixture/clusters"
 	fi
@@ -29,9 +29,20 @@ fail() {
 pg=$fixture/pg
 work=$fixture/work
 mkdir -p "$fixture/bin" "$pg"/{bin,include,lib,locale,share,extensions,sql/sub} "$work"
-for cmd in awk bash cat chmod cp dirname find ln mkdir mktemp realpath rm sed sort; do
+for cmd in awk bash cat chmod cp dirname find ln ls mkdir realpath rm sed sort; do
 	ln -s "$(type -P "$cmd")" "$fixture/bin/$cmd"
 done
+ln -s "$(type -P mktemp)" "$fixture/bin/mktemp-real"
+cat >"$fixture/bin/mktemp" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+# Keep even the scripts' absolute temporary templates inside this fixture.
+if [[ $# == 2 && $1 == -d && ( $2 == /tmp/pgzx.XXXXXXXX || $2 == /tmp/pgzx-extension.XXXXXXXX ) ]]; then
+	set -- -d "$FIXTURE/${2##*/}"
+fi
+exec mktemp-real "$@"
+STUB
+chmod +x "$fixture/bin/mktemp"
 for cmd in pgenv pglocal; do
 	ln -s "$repo/dev/bin/$cmd" "$fixture/bin/$cmd"
 done
@@ -39,6 +50,73 @@ isolated() {
 	env -i PATH="$fixture/bin" FIXTURE="$fixture" PRJ_ROOT="$work" PG_HOME="$pg" \
 		PGZX_SOURCE_PG_CONFIG="$fixture/pg_config" "$@"
 }
+# Exercise pgbuild itself; only its expensive/external tool boundaries are fake.
+cat >"$fixture/bin/pgbuild-stub" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+case ${0##*/} in
+git)
+	[[ $* == "clone --single-branch -b fixture-tag fixture-repo $WORKDIR/postgresql_src" ]]
+	step=clone
+	;;
+meson)
+	[[ $1 == setup && $2 == "$WORKDIR/postgresql_src/build" && $3 == "$WORKDIR/postgresql_src" ]]
+	step=configure
+	;;
+ninja)
+	[[ $1 == -C && $2 == "$WORKDIR/postgresql_src/build" ]]
+	if [[ $# == 3 && $3 == install ]]; then step=install; else [[ $# == 2 ]]; step=build; fi
+	;;
+esac
+printf '%s\n' "$step" >>"$FIXTURE/pgbuild-events"
+if [[ $FAIL_STEP == "$step" ]]; then exit 7; fi
+if [[ $step == clone ]]; then mkdir -p "$WORKDIR/postgresql_src"; fi
+STUB
+chmod +x "$fixture/bin/pgbuild-stub"
+for cmd in git meson ninja; do
+	ln -s pgbuild-stub "$fixture/bin/$cmd"
+done
+pgbuild_case() (
+	local command=$1 fail_step=$2 want_status=$3 want_events=$4 status=0
+	local -a args=()
+	[[ $command == full ]] || args+=("$command")
+	output=$fixture/pgbuild.log
+	rm -rf -- "$fixture/pgbuild"
+	: >"$fixture/pgbuild-events"
+	isolated WORKDIR="$fixture/pgbuild" FAIL_STEP="$fail_step" "$repo/dev/bin/pgbuild" \
+		--repo fixture-repo --branch fixture-tag "${args[@]}" >"$output" 2>&1 || status=$?
+	[[ $status == "$want_status" ]] || fail "pgbuild $command ($fail_step) exited $status, wanted $want_status"
+	[[ $(<"$fixture/pgbuild-events") == "$want_events" ]] || fail "pgbuild $command continued after $fail_step or skipped a stage"
+)
+for command in full clone configure build install; do
+	if [[ $command == full ]]; then events=$'clone\nconfigure\nbuild\ninstall'; else events=$command; fi
+	pgbuild_case "$command" '' 0 "$events"
+done
+events=''
+for step in clone configure build install; do
+	events=${events:+$events$'\n'}$step
+	pgbuild_case full "$step" 7 "$events"
+	pgbuild_case "$step" "$step" 7 "$step"
+done
+# A prior checkout (or even one hidden file) must never be treated as this tag.
+for command in full clone; do
+	for file in prior-tag .hidden; do
+		rm -rf -- "$fixture/pgbuild"
+		mkdir -p "$fixture/pgbuild/postgresql_src"
+		printf 'another-release\n' >"$fixture/pgbuild/postgresql_src/$file"
+		: >"$fixture/pgbuild-events"
+		output=$fixture/pgbuild-nonempty.log
+		args=()
+		[[ $command == full ]] || args+=("$command")
+		status=0
+		isolated WORKDIR="$fixture/pgbuild" FAIL_STEP='' "$repo/dev/bin/pgbuild" \
+			--repo fixture-repo --branch fixture-tag "${args[@]}" >"$output" 2>&1 || status=$?
+		[[ $status == 1 && ! -s $fixture/pgbuild-events ]] || fail "pgbuild $command accepted nonempty source ($file)"
+		[[ $(<"$fixture/pgbuild/postgresql_src/$file") == another-release &&
+		$(find "$fixture/pgbuild" -type f | wc -l) == 1 ]] || fail "pgbuild modified nonempty source ($file)"
+	done
+done
+
 cat >"$fixture/pg_config" <<'STUB'
 #!/usr/bin/env bash
 set -eu
@@ -106,7 +184,7 @@ record() { printf '%s\n' "$1" >>"$FIXTURE/events"; }
 case ${0##*/} in
 initdb | pg_ctl)
 	cluster=${2%/data}
-	[[ $2 == "$cluster/data" && ( $cluster == /tmp/pgzx.???????? || $cluster == /tmp/pgzx-extension.???????? ) ]]
+	[[ $2 == "$cluster/data" && ( $cluster == "$FIXTURE"/pgzx.???????? || $cluster == "$FIXTURE"/pgzx-extension.???????? ) ]]
 	;;
 esac
 case "${0##*/} $*" in
@@ -137,7 +215,7 @@ case "${0##*/} $*" in
 "zig build -freference-trace -p $PG_HOME" | 'zig build pg_regress --verbose')
 	[[ $PWD == "$FIXTURE/work/examples/sqlfns" ]]
 	;;
-"zig build -p /tmp/pgzx-extension."????????"/pg/19 -Dtest-socket=/tmp/pgzx-extension."????????" pg_regress")
+"zig build -p $FIXTURE/pgzx-extension."????????"/pg/19 -Dtest-socket=$FIXTURE/pgzx-extension."????????" pg_regress")
 	cluster=${4#-Dtest-socket=}
 	[[ $PWD == "$PGHOST/starter" && $3 == "$cluster/pg/19" && -s $cluster/data/postmaster.pid ]]
 	if [[ -v DESTDIR ]]; then

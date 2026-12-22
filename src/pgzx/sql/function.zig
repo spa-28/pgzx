@@ -6,7 +6,8 @@ const args = fmgr.args;
 const err = @import("../err.zig");
 const elog = @import("../elog.zig");
 
-pub fn signature(comptime callback: anytype) type {
+/// Shared SQL inputs; Injected is a non-SQL callback parameter, if any.
+pub fn inputSignature(comptime callback: anytype, comptime Injected: ?type) type {
     const info = switch (@typeInfo(@TypeOf(callback))) {
         .@"fn" => |f| f,
         else => @compileError("pgzx.sql: expected a function callback"),
@@ -14,12 +15,18 @@ pub fn signature(comptime callback: anytype) type {
     var input_buffer: [info.param_types.len]codec.Descriptor = undefined;
     var sql_index: usize = 0;
     var has_call_info = false;
+    var has_injected = false;
     var allows_null = false;
     for (info.param_types) |param| {
         const T = param orelse @compileError(std.fmt.comptimePrint("pgzx.sql: argument {d} has no SQL type: unresolved parameter", .{sql_index + 1}));
         if (T == pg.FunctionCallInfo) {
             if (has_call_info) @compileError(std.fmt.comptimePrint("pgzx.sql: argument {d}: repeated FunctionCallInfo", .{sql_index + 1}));
             has_call_info = true;
+            continue;
+        }
+        if (Injected != null and T == Injected.?) {
+            if (has_injected) @compileError("pgzx.sql: repeated output sink");
+            has_injected = true;
             continue;
         }
         const d = codec.describe(T) orelse @compileError(std.fmt.comptimePrint("pgzx.sql: argument {d} has no SQL type: {s}", .{ sql_index + 1, @typeName(T) }));
@@ -29,15 +36,24 @@ pub fn signature(comptime callback: anytype) type {
         sql_index += 1;
     }
     if (info.attrs.varargs) @compileError(std.fmt.comptimePrint("pgzx.sql: argument {d} has no SQL type: varargs", .{sql_index + 1}));
-    const Return = info.return_type orelse @compileError("pgzx.sql: result has no SQL type: unresolved result");
-    const Result = if (@typeInfo(Return) == .error_union) @typeInfo(Return).error_union.payload else Return;
-    const ret = codec.describe(Result) orelse @compileError("pgzx.sql: result has no SQL type: " ++ @typeName(Result));
+    if (Injected != null and !has_injected) @compileError("pgzx.sql: missing output sink");
     const descriptors = input_buffer[0..sql_index].*;
     const nullable = allows_null;
     return struct {
         pub const inputs = descriptors;
-        pub const result = ret;
         pub const allows_null_input = nullable;
+    };
+}
+
+pub fn signature(comptime callback: anytype) type {
+    const Inputs = inputSignature(callback, null);
+    const Return = @typeInfo(@TypeOf(callback)).@"fn".return_type orelse @compileError("pgzx.sql: result has no SQL type: unresolved result");
+    const Result = if (@typeInfo(Return) == .error_union) @typeInfo(Return).error_union.payload else Return;
+    const ret = codec.describe(Result) orelse @compileError("pgzx.sql: result has no SQL type: " ++ @typeName(Result));
+    return struct {
+        pub const inputs = Inputs.inputs;
+        pub const result = ret;
+        pub const allows_null_input = Inputs.allows_null_input;
     };
 }
 
@@ -58,41 +74,65 @@ pub inline fn function(comptime name: []const u8, comptime callback: anytype) vo
 /// Keep all Zig cleanup inside the error-returning side of the FMGR boundary.
 pub fn invoke(comptime f: anytype, fcinfo: pg.FunctionCallInfo) !pg.NullableDatum {
     const S = signature(f);
-    if (fcinfo == null) return error.SqlTypeMismatch;
     const destination = pg.CurrentMemoryContext;
-    const info = fcinfo.*.flinfo;
-    if (info == null or info.*.fn_oid == pg.InvalidOid or info.*.fn_retset or
-        (S.allows_null_input and info.*.fn_strict)) return error.SqlTypeMismatch;
-    var oids: [*c]pg.Oid = null;
-    var n: c_int = 0;
-    const result_oid = try err.wrap(pg.get_func_signature, .{ info.*.fn_oid, &oids, &n });
-    defer if (oids != null) pg.pfree(oids);
-    if (n != S.inputs.len or fcinfo.*.nargs != n or result_oid != S.result.oid)
-        return error.SqlTypeMismatch;
-
-    var callArgs: std.meta.ArgsTuple(@TypeOf(f)) = undefined;
-    comptime var index: u32 = 0;
-    inline for (0..callArgs.len) |i| {
-        const T = @TypeOf(callArgs[i]);
-        if (T == pg.FunctionCallInfo) {
-            callArgs[i] = fcinfo;
-        } else {
-            callArgs[i] = try codec.decode(T, try args.mustGetArgNullable(fcinfo, index), oids[index], .argument);
-            index += 1;
-        }
-    }
+    const declared = try validateCall(S, fcinfo, false);
+    defer declared.deinit();
+    if (declared.result_oid != S.result.oid) return error.SqlTypeMismatch;
+    const callArgs = try decodeArguments(f, fcinfo, declared.input_oids, {});
     const Return = @typeInfo(@TypeOf(f)).@"fn".return_type.?;
     const Result = if (@typeInfo(Return) == .error_union) @typeInfo(Return).error_union.payload else Return;
     const value = if (@typeInfo(Return) == .error_union)
         try @call(.no_suspend, f, callArgs)
     else
         @call(.no_suspend, f, callArgs);
-    return codec.encode(Result, value, result_oid, destination);
+    return codec.encode(Result, value, declared.result_oid, destination);
+}
+
+const Call = struct {
+    result_oid: pg.Oid,
+    input_oids: [*c]pg.Oid,
+
+    pub fn deinit(self: Call) void {
+        if (self.input_oids != null) pg.pfree(self.input_oids);
+    }
+};
+
+pub fn validateCall(comptime S: type, fcinfo: pg.FunctionCallInfo, returns_set: bool) !Call {
+    if (fcinfo == null) return error.SqlTypeMismatch;
+    const info = fcinfo.*.flinfo;
+    if (info == null or info.*.fn_oid == pg.InvalidOid or info.*.fn_retset != returns_set or
+        (S.allows_null_input and info.*.fn_strict)) return error.SqlTypeMismatch;
+    var oids: [*c]pg.Oid = null;
+    errdefer if (oids != null) pg.pfree(oids);
+    var n: c_int = 0;
+    const result_oid = try err.wrap(pg.get_func_signature, .{ info.*.fn_oid, &oids, &n });
+    if (n != S.inputs.len or fcinfo.*.nargs != n) return error.SqlTypeMismatch;
+    return .{ .result_oid = result_oid, .input_oids = oids };
+}
+
+pub fn decodeArguments(comptime f: anytype, fcinfo: pg.FunctionCallInfo, oids: [*c]pg.Oid, injected: anytype) !std.meta.ArgsTuple(@TypeOf(f)) {
+    var call_args: std.meta.ArgsTuple(@TypeOf(f)) = undefined;
+    comptime var index: u32 = 0;
+    inline for (0..call_args.len) |i| {
+        const T = @TypeOf(call_args[i]);
+        if (T == pg.FunctionCallInfo) {
+            call_args[i] = fcinfo;
+        } else if (@TypeOf(injected) != void and T == @TypeOf(injected)) {
+            call_args[i] = injected;
+        } else {
+            call_args[i] = try codec.decode(T, try args.mustGetArgNullable(fcinfo, index), oids[index], .argument);
+            index += 1;
+        }
+    }
+    return call_args;
 }
 
 pub fn raiseSql(e: anyerror) noreturn {
     switch (e) {
         error.SqlTypeMismatch => report(pg.ERRCODE_DATATYPE_MISMATCH, e),
+        error.SqlSetContext, error.SqlAggregateContext, error.SqlTriggerContext => report(pg.ERRCODE_FEATURE_NOT_SUPPORTED, e),
+        error.SqlTriggerOperation => report(pg.ERRCODE_E_R_I_E_TRIGGER_PROTOCOL_VIOLATED, e),
+        error.SqlTriggerColumn => report(pg.ERRCODE_UNDEFINED_COLUMN, e),
         error.UnexpectedNullValue => report(pg.ERRCODE_NULL_VALUE_NOT_ALLOWED, e),
         error.InvalidSqlText => report(pg.ERRCODE_CHARACTER_NOT_IN_REPERTOIRE, e),
         error.SqlValueTooLarge => report(pg.ERRCODE_PROGRAM_LIMIT_EXCEEDED, e),

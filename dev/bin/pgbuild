@@ -61,8 +61,8 @@ clone() {
 	echo "Downloading postgres source from $POSTGRES_REPO"
 
 	if [ -d "$PG_SRC_DIR" ] && [ -n "$(ls -A "$PG_SRC_DIR")" ]; then
-		echo "The directory $PG_SRC_DIR already exists and is not empty. Aborting."
-		return 0
+		echo "The directory $PG_SRC_DIR already exists and is not empty. Aborting." >&2
+		return 1
 	fi
 
 	mkdir -p "$(dirname "$PG_SRC_DIR")"
@@ -134,7 +134,10 @@ install() {
 # The first argument determines the function to run. If no argument is given we run all commands in order:
 
 if [ -z "$1" ]; then
-	clone && configure && build && install
+	clone
+	configure
+	build
+	install
 	exit 0
 fi
 

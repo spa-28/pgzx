@@ -7,6 +7,58 @@ const err = @import("err.zig");
 const datum = @import("datum.zig");
 const codec = @import("sql/codec.zig");
 
+// Only the active SPI stack is tracked, in its own procedure contexts. No saved
+// plans or backend-lifetime handle registry. The serial prevents address reuse
+// from making a finished Session (or one of its handles) live again.
+var active_frame: ?*SessionFrame = null;
+var frame_serial: u64 = 0;
+
+const SessionFrame = struct {
+    serial: u64,
+    parent: ?*SessionFrame,
+    cursors: ?*CursorLink = null,
+    error_generation: u64,
+    reset: pg.MemoryContextCallback,
+
+    fn onReset(arg: ?*anyopaque) callconv(.c) void {
+        const self: *SessionFrame = @ptrCast(@alignCast(arg));
+        // After an ERROR, SPI_finish can free the frame before transaction
+        // cleanup drops its portals. Disarm those portal-owned callbacks first.
+        var cursor = self.cursors;
+        while (cursor) |link| : (cursor = link.next) {
+            if (link.portal != null) link.reset.arg = null;
+        }
+        if (active_frame == self) active_frame = self.parent;
+    }
+};
+
+const CursorLink = struct {
+    portal: pg.Portal,
+    reset: *pg.MemoryContextCallback,
+    next: ?*CursorLink,
+
+    // SQL CLOSE can be followed by DECLARE reusing both name and address.
+    // Invalidate this link when the original portal is destroyed, not on lookup.
+    fn onPortalReset(arg: ?*anyopaque) callconv(.c) void {
+        const self: *CursorLink = @ptrCast(@alignCast(arg orelse return));
+        self.portal = null;
+    }
+
+    fn close(self: *CursorLink) !void {
+        if (self.portal != null) try err.wrap(pg.SPI_cursor_close, .{self.portal});
+    }
+};
+
+// Successful native recovery restores the command's entry checkpoint for all
+// enclosing frames/triggers. Do not enter another command with a pending error,
+// including through legacy spi.exec, which does not call Session.frame().
+inline fn runCommand(comptime f: anytype, args: anytype) err.ElogIndicator!@typeInfo(@TypeOf(f)).@"fn".return_type.? {
+    if (active_frame) |frame| {
+        if (frame.error_generation != err.errorGeneration()) return error.PGErrorStack;
+    }
+    return err.wrapCommand(f, args);
+}
+
 const Opened = struct {
     status: c_int,
     work: pg.MemoryContext,
@@ -20,8 +72,28 @@ fn enterSpi(non_atomic: bool) Opened {
 pub const Session = struct {
     destination: pg.MemoryContext,
     work: pg.MemoryContext,
+    serial: u64,
+
+    fn frame(self: Session) SPIError!*SessionFrame {
+        const current = active_frame orelse return error.SPIClosed;
+        if (current.serial != self.serial) return error.SPIWrongSession;
+        if (current.error_generation != err.errorGeneration()) return error.PGErrorStack;
+        return current;
+    }
+
+    pub fn prepare(self: Session, comptime Params: type, statement: [:0]const u8) !Plan(Params) {
+        _ = try self.frame();
+        var types = Plan(Params).parameter_types;
+        const old = pg.MemoryContextSwitchTo(self.work);
+        defer _ = pg.MemoryContextSwitchTo(old);
+        const handle = try runCommand(pg.SPI_prepare_cursor, .{ statement.ptr, @as(c_int, types.len), if (types.len == 0) null else &types, pg.CURSOR_OPT_NO_SCROLL });
+        try checkStatus(pg.SPI_result);
+        if (handle == null) return error.SPIArgument;
+        return .{ .session = self, .handle = handle };
+    }
 
     pub fn query(self: Session, statement: [:0]const u8, options: ExecOptions) SPIError!Rows {
+        _ = try self.frame();
         _ = try execImpl(statement, options);
         return Rows.init(self);
     }
@@ -31,6 +103,7 @@ pub const Session = struct {
     }
 
     pub fn convProcessed(self: Session, comptime T: type, row: c_int, col: c_int) !T {
+        _ = try self.frame();
         if (row < 0) return err.PGError.SPIInvalidRowIndex;
         return convBinValue(T, SPIFrame.get(self), @intCast(row), col);
     }
@@ -43,7 +116,22 @@ fn open(non_atomic: bool) SPIError!Session {
     try checkStatus(entered.status);
     if (entered.status != pg.SPI_OK_CONNECT) return error.SPIConnectFailed;
     _ = pg.MemoryContextSwitchTo(entered.work);
-    return .{ .destination = destination, .work = entered.work };
+    var bound = mem.MemoryContextAllocator.init(entered.work, .{});
+    const frame = bound.allocator().create(SessionFrame) catch |cause| {
+        _ = pg.MemoryContextSwitchTo(destination);
+        _ = try err.wrap(pg.SPI_finish, .{});
+        return cause;
+    };
+    frame_serial += 1;
+    frame.* = .{
+        .serial = frame_serial,
+        .parent = active_frame,
+        .error_generation = err.errorGeneration(),
+        .reset = .{ .func = SessionFrame.onReset, .arg = frame },
+    };
+    pg.MemoryContextRegisterResetCallback(entered.work, &frame.reset);
+    active_frame = frame;
+    return .{ .destination = destination, .work = entered.work, .serial = frame.serial };
 }
 
 pub fn connect() SPIError!Session {
@@ -54,7 +142,37 @@ pub fn connectNonAtomic() SPIError!Session {
     return open(true);
 }
 
+/// Release rows, then cursors, then plans before finishing the session. Normal
+/// finish also closes forgotten portals (SPI_finish alone does not). After a
+/// backend error, do not resume SPI work: let PostgreSQL abort release portals.
+/// Owning handles must not be copied. close() is fallible; use explicit `try`
+/// on success. A deferred `close() catch {}` is safe when unwinding errors
+/// captured by err.wrap (including other pgzx APIs): close returns PGErrorStack
+/// without touching backend resources. Do not ignore that error and resume work.
+/// finish only unwinds the native frame; transaction abort releases portals.
+/// Raw backend longjmp/errors outside err.wrap cannot provide Zig cleanup.
+/// When mixing APIs, match each nested native SPI_connect with native SPI_finish
+/// and each managed connect with this finish, in stack order. Do not use managed
+/// Session/Plan/Cursor operations while a raw native child frame is active.
+/// Legacy native-only SPI_connect followed by this finish remains supported
+/// when no managed frame is active; it must not close a raw child above one.
 pub fn finish() void {
+    if (active_frame) |frame| {
+        if (frame.error_generation == err.errorGeneration()) {
+            while (frame.cursors) |link| {
+                // Match legacy finish's void ABI: unexpected cleanup ERROR is
+                // rethrown, never swallowed or replaced by another SPI command.
+                link.close() catch {
+                    err.pgRethrow();
+                    unreachable;
+                };
+                frame.cursors = link.next;
+            }
+        }
+    }
+    // Native finish restores its saved caller before deleting the procedure
+    // context. err.wrap would restore that deleted entry context afterwards,
+    // notably on the legacy native-only path where no managed frame exists.
     _ = pg.SPI_finish();
 }
 
@@ -78,7 +196,175 @@ pub const ExecOptions = struct {
     args: ?Args = null,
 };
 
-pub const SPIError = err.PGError || std.mem.Allocator.Error;
+pub const SPIError = err.PGError || std.mem.Allocator.Error || error{
+    SPIClosed,
+    SPIWrongSession,
+    SPIInvalidCount,
+    SPINotCursor,
+};
+
+pub const PlanOptions = struct {
+    read_only: bool = false,
+    limit: c_long = 0,
+};
+
+/// Session-local, reusable prepared statement. Do not copy owning handles.
+/// Bind fields map to $1, $2, ... in declaration order, including tuple fields.
+/// Each operation releases its bind context; a portal copies its own parameters.
+pub fn Plan(comptime Params: type) type {
+    const info = switch (@typeInfo(Params)) {
+        .@"struct" => |value| value,
+        else => @compileError("SPI parameters must be a tuple or struct"),
+    };
+    const fields = info.field_names;
+    if (fields.len > std.math.maxInt(c_int)) @compileError("too many SPI parameters");
+    const types = comptime blk: {
+        var result: [fields.len]pg.Oid = undefined;
+        for (info.field_types, info.field_attrs, 0..) |T, attrs, i| {
+            if (attrs.@"comptime") @compileError("SPI parameter fields cannot be comptime");
+            const descriptor = codec.describe(T) orelse @compileError("unsupported SPI parameter: " ++ @typeName(T));
+            if (descriptor.kind == .void_result) @compileError("void cannot be a SPI parameter");
+            result[i] = descriptor.oid;
+        }
+        break :blk result;
+    };
+    return struct {
+        session: Session,
+        handle: pg.SPIPlanPtr,
+
+        const Self = @This();
+        const parameter_types = types;
+        const Bind = struct {
+            values: [fields.len]pg.Datum,
+            nulls: [fields.len]u8,
+
+            fn init(params: Params, context: pg.MemoryContext) !@This() {
+                var result: @This() = undefined;
+                inline for (fields, 0..) |field, i| {
+                    const value = try codec.encode(info.field_types[i], @field(params, field), types[i], context);
+                    result.values[i] = value.value;
+                    result.nulls[i] = if (value.isnull) 'n' else ' ';
+                }
+                return result;
+            }
+        };
+
+        fn check(self: *const Self, options: PlanOptions) !void {
+            if (self.handle == null) return error.SPIClosed;
+            _ = try self.session.frame();
+            if (options.limit < 0) return error.SPIInvalidCount;
+        }
+
+        pub fn query(self: *Self, params: Params, options: PlanOptions) !Rows {
+            return (try self.execute(params, options)).rows;
+        }
+
+        fn execute(self: *Self, params: Params, options: PlanOptions) !struct { rows: Rows, status: c_int } {
+            try self.check(options);
+            var scratch = try mem.createAllocSetContext("pgzx SPI bind", .{ .parent = self.session.work });
+            defer scratch.deinit();
+            var bind = try Bind.init(params, scratch.context());
+            // Never enter SPI with CurrentMemoryContext pointing into bind
+            // scratch: err.wrap restores its entry context after the call.
+            const old = pg.MemoryContextSwitchTo(self.session.work);
+            defer _ = pg.MemoryContextSwitchTo(old);
+            const status = try runCommand(pg.SPI_execute_plan, .{ self.handle, if (fields.len == 0) null else &bind.values, if (fields.len == 0) null else &bind.nulls, options.read_only, options.limit });
+            try checkStatus(status);
+            return .{ .rows = Rows.init(self.session), .status = status };
+        }
+
+        pub fn queryTyped(self: *Self, comptime T: type, params: Params, options: PlanOptions) !RowsOf(T) {
+            return (try self.query(params, options)).typed(T);
+        }
+
+        /// Return the SPI command status (not a row count), as spi.exec does.
+        pub fn exec(self: *Self, params: Params, options: PlanOptions) !isize {
+            var result = try self.execute(params, options);
+            defer result.rows.deinit();
+            return @intCast(result.status);
+        }
+
+        pub fn cursor(self: *Self, params: Params, options: PlanOptions) !Cursor {
+            try self.check(options);
+            const is_cursor = try err.wrap(pg.SPI_is_cursor_plan, .{self.handle});
+            try checkStatus(pg.SPI_result);
+            if (!is_cursor) return error.SPINotCursor;
+            var scratch = try mem.createAllocSetContext("pgzx SPI bind", .{ .parent = self.session.work });
+            defer scratch.deinit();
+            var bind = try Bind.init(params, scratch.context());
+            var bound = mem.MemoryContextAllocator.init(self.session.work, .{});
+            const link = try bound.allocator().create(CursorLink);
+            errdefer bound.allocator().destroy(link);
+            const old = pg.MemoryContextSwitchTo(self.session.work);
+            defer _ = pg.MemoryContextSwitchTo(old);
+            const portal = try runCommand(pg.SPI_cursor_open, .{ @as([*c]const u8, null), self.handle, if (fields.len == 0) null else &bind.values, if (fields.len == 0) null else &bind.nulls, options.read_only });
+            if (portal == null) {
+                try checkStatus(pg.SPI_result);
+                return error.SPIArgument;
+            }
+            const frame = try self.session.frame();
+            // The link belongs to SPI, the callback to the portal. Either
+            // context can go first; the first reset severs the other side.
+            const ctx = portal.*.portalContext;
+            const reset: *pg.MemoryContextCallback = @ptrCast(@alignCast(try err.wrap(pg.MemoryContextAlloc, .{ ctx, @sizeOf(pg.MemoryContextCallback) })));
+            reset.* = .{ .func = CursorLink.onPortalReset, .arg = link };
+            link.* = .{ .portal = portal, .reset = reset, .next = frame.cursors };
+            pg.MemoryContextRegisterResetCallback(ctx, reset);
+            frame.cursors = link;
+            return .{ .session = self.session, .link = link, .remaining = if (options.limit == 0) null else options.limit };
+        }
+
+        /// Idempotent on this handle. On PGErrorStack, leave backend resources
+        /// to SPI_finish/transaction abort rather than issuing cleanup commands.
+        pub fn close(self: *Self) !void {
+            if (self.handle == null) return;
+            _ = try self.session.frame();
+            const handle = self.handle;
+            self.handle = null;
+            const status = try err.wrap(pg.SPI_freeplan, .{handle});
+            try checkStatus(status);
+        }
+    };
+}
+
+/// Unnamed forward-only native portal. Each fetch owns an independent Rows;
+/// keep those rows alive if borrowed values must survive fetching another batch.
+pub const Cursor = struct {
+    session: Session,
+    link: ?*CursorLink,
+    remaining: ?c_long,
+
+    pub fn fetch(self: *Cursor, count: i64) !Rows {
+        const link = self.link orelse return error.SPIClosed;
+        _ = try self.session.frame();
+        if (count <= 0 or count >= std.math.maxInt(c_long)) return error.SPIInvalidCount;
+        if (link.portal == null) return error.SPIClosed;
+        const amount: c_long = @intCast(if (self.remaining) |left| @min(left, count) else count);
+        if (amount == 0) return .{ .row = -1, .spi_frame = .{ .destination = self.session.destination, .work = self.session.work, .processed = 0, .tuptable = null } };
+        const old = pg.MemoryContextSwitchTo(self.session.work);
+        defer _ = pg.MemoryContextSwitchTo(old);
+        try runCommand(pg.SPI_cursor_fetch, .{ link.portal, true, amount });
+        if (self.remaining) |*left| left.* -= @intCast(pg.SPI_processed);
+        return Rows.init(self.session);
+    }
+
+    pub fn close(self: *Cursor) !void {
+        const link = self.link orelse return;
+        const frame = try self.session.frame();
+        // On ERROR the portal may still exist: leave its link for frame reset.
+        try link.close();
+        self.link = null;
+        var slot = &frame.cursors;
+        while (slot.*) |current| {
+            if (current == link) {
+                slot.* = current.next;
+                break;
+            }
+            slot = &current.next;
+        }
+        pg.pfree(link);
+    }
+};
 
 pub fn exec(sql: [:0]const u8, options: ExecOptions) SPIError!isize {
     const ret = try execImpl(sql, options);
@@ -117,7 +403,7 @@ fn execImpl(sql: [:0]const u8, options: ExecOptions) SPIError!c_int {
             break :blk buf.ptr;
         };
 
-        const status = try err.wrap(pg.SPI_execute_with_args, .{
+        const status = try runCommand(pg.SPI_execute_with_args, .{
             sql.ptr,
             @as(c_int, @intCast(n)),
             @constCast(args.types.ptr),
@@ -129,7 +415,7 @@ fn execImpl(sql: [:0]const u8, options: ExecOptions) SPIError!c_int {
         try checkStatus(status);
         return status;
     } else {
-        const status = try err.wrap(pg.SPI_execute, .{ sql.ptr, options.read_only, options.limit });
+        const status = try runCommand(pg.SPI_execute, .{ sql.ptr, options.read_only, options.limit });
         try checkStatus(status);
         return status;
     }

@@ -13,7 +13,7 @@ pub fn build(b: *std.Build) void {
 
     const steps = .{
         .docs = b.step("docs", "Generate documentation"),
-        .serve_docs = b.step("serve_docs", "Docs HTTP server http://localhost:8080/#docs.pgzx"),
+        .serve_docs = b.step("serve_docs", "Docs HTTP server http://127.0.0.1:8080/#docs"),
 
         // Unit tests installer target
         // Optionally build and install the extension, so we can hook up with t a debugger and run tests manually.
@@ -65,10 +65,11 @@ pub fn build(b: *std.Build) void {
         module.addIncludePath(b.path("./src/pgzx/c/include/"));
         addNixSystemIncludePaths(b, module);
 
-        // libpq support
+        // Native C wrappers, propagated with the bindings to downstream modules.
         module.addCSourceFiles(.{
             .files = &[_][]const u8{
                 "./src/pgzx/c/libpqsrv.c",
+                "./src/pgzx/c/tuple.c",
             },
             .flags = &[_][]const u8{
                 "-I", pgbuild.getIncludeDir(),

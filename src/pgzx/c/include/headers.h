@@ -10,6 +10,7 @@
 
 #include "postgres_ext.h"
 #include "fmgr.h"
+#include "utils/tuplestore.h"
 #include "miscadmin.h"
 // Angle include: -I list picks our PG15 shim first, whose include_next
 // then resolves the real header on PG16+.
@@ -18,6 +19,7 @@
 #include "access/tsmapi.h"
 #include "access/xact.h"
 #include "commands/event_trigger.h"
+#include "commands/trigger.h"
 #include "catalog/binary_upgrade.h"
 #include "catalog/catalog.h"
 #include "catalog/catversion.h"
@@ -182,6 +184,7 @@
 #include "utils/datum.h"
 #include "utils/hsearch.h"
 #include "utils/datetime.h"
+#include "utils/date.h"
 #include "utils/guc.h"
 #if PG_VERSION_NUM >= 160000
 #include "utils/guc_hooks.h"
@@ -208,3 +211,50 @@
 #include "libpq-events.h"
 #include "libpq/libpq-be.h"
 #include "libpqsrv.h"
+
+/* Minimal funcapi.h declarations, verified against PostgreSQL 15-19.
+ * Including the whole header makes translate-c synthesize an `args` method
+ * for extract_variadic_args, colliding with FunctionCallInfo's flexible array.
+ * No backend structs or version-dependent layouts are duplicated here. */
+#ifndef FUNCAPI_H
+typedef enum TypeFuncClass
+{
+    TYPEFUNC_SCALAR,
+    TYPEFUNC_COMPOSITE,
+    TYPEFUNC_COMPOSITE_DOMAIN,
+    TYPEFUNC_RECORD,
+    TYPEFUNC_OTHER
+} TypeFuncClass;
+extern TypeFuncClass get_call_result_type(FunctionCallInfo fcinfo,
+                                         Oid *resultTypeId,
+                                         TupleDesc *resultTupleDesc);
+#define MAT_SRF_USE_EXPECTED_DESC 0x01
+#define MAT_SRF_BLESS 0x02
+/* bits32 in PG15-18 is a typedef of uint32; PG19 uses uint32 directly. */
+extern void InitMaterializedSRF(FunctionCallInfo fcinfo, uint32 flags);
+#endif
+
+/* Physical one-based attribute access. False means absent (outputs unchanged);
+ * a dropped attribute is present but returns InvalidOid. No allocation/errors. */
+extern bool pgzx_tuple_attribute(TupleDesc desc, int attnum,
+                                 Oid *type_oid, int32 *typmod);
+/* Native attgenerated marker of a validated, live attribute. */
+extern char pgzx_tuple_generation(TupleDesc desc, int attnum);
+extern Datum pgzx_tuple_getattr(HeapTuple tuple, TupleDesc desc, int attnum,
+                                bool *isnull);
+
+/* Typed wrappers avoid signed/size_t arithmetic in translated array macros. */
+static inline int *pgzx_array_lower_bounds(ArrayType *array)
+{
+    return ARR_LBOUND(array);
+}
+
+static inline Size pgzx_array_overhead(int ndims, int nelems, bool hasnulls)
+{
+    return hasnulls ? ARR_OVERHEAD_WITHNULLS(ndims, nelems) : ARR_OVERHEAD_NONULLS(ndims);
+}
+
+static inline Size pgzx_array_data_offset(ArrayType *array)
+{
+    return ARR_DATA_OFFSET(array);
+}

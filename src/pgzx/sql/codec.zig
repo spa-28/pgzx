@@ -1,4 +1,3 @@
-const std = @import("std");
 const pg = @import("pgzx_pgsys");
 const datum = @import("../datum.zig");
 const err = @import("../err.zig");
@@ -7,6 +6,9 @@ const varlena = @import("varlena.zig");
 const Bytea = @import("bytea.zig").Bytea;
 const uuid = @import("uuid.zig");
 const Uuid = uuid.Uuid;
+const values = @import("values.zig");
+const array = @import("array.zig");
+const validateText = values.validateText;
 
 pub const Oid = struct { value: pg.Oid };
 pub const Char = struct { value: u8 };
@@ -18,6 +20,9 @@ pub const Kind = enum {
     text,
     bytea,
     uuid,
+    native_reference,
+    temporal,
+    array,
     oid,
     name,
     char,
@@ -33,28 +38,40 @@ pub const Descriptor = struct {
 };
 
 const mappings = .{
-    .{ bool, "boolean", pg.BOOLOID, Kind.primitive },
-    .{ i16, "smallint", pg.INT2OID, Kind.primitive },
-    .{ i32, "integer", pg.INT4OID, Kind.primitive },
-    .{ i64, "bigint", pg.INT8OID, Kind.primitive },
-    .{ f32, "real", pg.FLOAT4OID, Kind.primitive },
-    .{ f64, "double precision", pg.FLOAT8OID, Kind.primitive },
-    .{ []const u8, "text", pg.TEXTOID, Kind.text },
-    .{ Bytea, "bytea", pg.BYTEAOID, Kind.bytea },
-    .{ Uuid, "uuid", pg.UUIDOID, Kind.uuid },
-    .{ Oid, "oid", pg.OIDOID, Kind.oid },
-    .{ Char, "\"char\"", pg.CHAROID, Kind.char },
-    .{ Name, "name", pg.NAMEOID, Kind.name },
-    .{ CString, "cstring", pg.CSTRINGOID, Kind.cstring },
-    .{ void, "void", pg.VOIDOID, Kind.void_result },
+    .{ bool, "boolean", pg.BOOLOID, Kind.primitive, pg.BOOLARRAYOID },
+    .{ i16, "smallint", pg.INT2OID, Kind.primitive, pg.INT2ARRAYOID },
+    .{ i32, "integer", pg.INT4OID, Kind.primitive, pg.INT4ARRAYOID },
+    .{ i64, "bigint", pg.INT8OID, Kind.primitive, pg.INT8ARRAYOID },
+    .{ f32, "real", pg.FLOAT4OID, Kind.primitive, pg.FLOAT4ARRAYOID },
+    .{ f64, "double precision", pg.FLOAT8OID, Kind.primitive, pg.FLOAT8ARRAYOID },
+    .{ []const u8, "text", pg.TEXTOID, Kind.text, pg.TEXTARRAYOID },
+    .{ Bytea, "bytea", pg.BYTEAOID, Kind.bytea, pg.BYTEAARRAYOID },
+    .{ Uuid, "uuid", pg.UUIDOID, Kind.uuid, pg.UUIDARRAYOID },
+    .{ values.Jsonb, "jsonb", pg.JSONBOID, Kind.native_reference, pg.JSONBARRAYOID },
+    .{ values.Numeric, "numeric", pg.NUMERICOID, Kind.native_reference, pg.NUMERICARRAYOID },
+    .{ values.Date, "date", pg.DATEOID, Kind.temporal, pg.DATEARRAYOID },
+    .{ values.Time, "time without time zone", pg.TIMEOID, Kind.temporal, pg.TIMEARRAYOID },
+    .{ values.Timestamp, "timestamp without time zone", pg.TIMESTAMPOID, Kind.temporal, pg.TIMESTAMPARRAYOID },
+    .{ values.TimestampTz, "timestamp with time zone", pg.TIMESTAMPTZOID, Kind.temporal, pg.TIMESTAMPTZARRAYOID },
+    .{ Oid, "oid", pg.OIDOID, Kind.oid, pg.OIDARRAYOID },
+    .{ Char, "\"char\"", pg.CHAROID, Kind.char, pg.CHARARRAYOID },
+    .{ Name, "name", pg.NAMEOID, Kind.name, pg.NAMEARRAYOID },
+    .{ CString, "cstring", pg.CSTRINGOID, Kind.cstring, pg.InvalidOid },
+    .{ void, "void", pg.VOIDOID, Kind.void_result, pg.InvalidOid },
 };
 
 pub fn describe(comptime T: type) ?Descriptor {
     const optional = @typeInfo(T) == .optional;
     const Base = if (optional) @typeInfo(T).optional.child else T;
     if (optional and Base == void) return null;
+    const candidate = @typeInfo(Base) == .@"struct" and @hasDecl(Base, "Element") and @TypeOf(Base.Element) == type;
     inline for (mappings) |m| {
         if (Base == m[0]) return .{ .name = m[1], .oid = m[2], .nullable = optional, .kind = m[3] };
+        if (comptime candidate) {
+            // Element only narrows lookup: exact type identity rejects impostors.
+            if (m[4] != pg.InvalidOid and Base.Element == m[0] and Base == array.Array(m[0]))
+                return .{ .name = m[1] ++ "[]", .oid = m[4], .nullable = optional, .kind = .array };
+        }
     }
     return null;
 }
@@ -108,6 +125,20 @@ fn decodeValue(comptime Base: type, value: pg.Datum, storage: Storage) !Base {
                 },
             };
         },
+        .native_reference => blk: {
+            if (value == 0) return error.SqlTypeMismatch;
+            const reference = Base{ .ptr = @ptrFromInt(value), .origin = .argument };
+            if (storage == .copy) {
+                const old = pg.MemoryContextSwitchTo(storage.copy);
+                defer _ = pg.MemoryContextSwitchTo(old);
+                break :blk try reference.copy();
+            }
+            // JSONB/Numeric access requires an ordinary, aligned varlena header.
+            const flat = try err.wrap(pg.pg_detoast_datum, .{@constCast(reference.ptr)});
+            break :blk .{ .ptr = @ptrCast(flat), .origin = if (storage == .borrowed) .borrowed else .argument };
+        },
+        .array => try array.read(Base.Element, value, storage),
+        .temporal => try Base.fromDatum(value),
         .uuid => try uuid.read(value),
         .name => blk: {
             if (value == 0) return error.SqlTypeMismatch;
@@ -157,6 +188,17 @@ pub fn encode(comptime T: type, value: T, declared: pg.Oid, destination: pg.Memo
                 };
                 break :blk @intFromPtr(base);
             },
+            .native_reference => blk: {
+                // Reject views before touching their possibly invalidated base.
+                const base = switch (value.origin) {
+                    .borrowed => return error.BorrowedResult,
+                    .argument => value.ptr,
+                    .context => |context| if (context == destination) value.ptr else (try value.copy()).ptr,
+                };
+                break :blk @intFromPtr(base);
+            },
+            .array => try array.write(T.Element, value, destination),
+            .temporal => try value.toDatum(),
             .uuid => try uuid.write(value, destination),
             .name => blk: {
                 try validateText(value.value);
@@ -170,13 +212,6 @@ pub fn encode(comptime T: type, value: T, declared: pg.Oid, destination: pg.Memo
         };
         return .{ .value = encoded, .isnull = false };
     }
-}
-
-fn validateText(bytes: []const u8) !void {
-    _ = try varlena.checkedSize(bytes.len);
-    if (std.mem.findScalar(u8, bytes, 0) != null) return error.InvalidSqlText;
-    if (bytes.len != 0 and !try err.wrap(pg.pg_verify_mbstr, .{ pg.GetDatabaseEncoding(), bytes.ptr, @as(c_int, @intCast(bytes.len)), true }))
-        return error.InvalidSqlText;
 }
 
 fn storeBytes(source: []const u8, storage: Storage) ![]const u8 {
