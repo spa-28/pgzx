@@ -32,7 +32,8 @@ mkdir -p "$fixture/bin" "$pg"/{bin,include,lib,locale,share,extensions,sql/sub} 
 for cmd in awk bash cat chmod cp dirname find ln ls mkdir realpath rm sed sort; do
 	ln -s "$(type -P "$cmd")" "$fixture/bin/$cmd"
 done
-ln -s "$(type -P mktemp)" "$fixture/bin/mktemp-real"
+# Multicall coreutils selects the applet by basename. Keep mktemp outside the stub PATH.
+ln -s "$(type -P mktemp)" "$fixture/mktemp"
 cat >"$fixture/bin/mktemp" <<'STUB'
 #!/usr/bin/env bash
 set -eu
@@ -40,7 +41,7 @@ set -eu
 if [[ $# == 2 && $1 == -d && ( $2 == /tmp/pgzx.XXXXXXXX || $2 == /tmp/pgzx-extension.XXXXXXXX ) ]]; then
 	set -- -d "$FIXTURE/${2##*/}"
 fi
-exec mktemp-real "$@"
+exec "$FIXTURE/mktemp" "$@"
 STUB
 chmod +x "$fixture/bin/mktemp"
 for cmd in pgenv pglocal; do
