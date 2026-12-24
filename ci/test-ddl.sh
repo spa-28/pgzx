@@ -122,12 +122,9 @@ PG_CONFIG="$work/split-pg_config" reject 'PostgreSQL uses a separate module dire
 test ! -e "$work/split/share/extension/demo--1.0.sql"
 PG_CONFIG="$work/split-pg_config" build sql -p "$work/split" --prefix-lib-dir "$work/modules"
 cmp "$first" "$work/split/share/extension/demo--1.0.sql"
-# Metadata must reflect the actual target mode/architecture, not the host compiler.
-# These cross objects are inspected, never loaded or executed; poisoned hooks remain lazy.
-metadata_target=aarch64-linux-gnu
-# Multilib RPM headers describe only x86_64; exercise explicit CPU selection there.
-if [[ -f $("${PG_CONFIG:-pg_config}" --includedir-server)/pg_config_x86_64.h ]]; then metadata_target=x86_64-linux-gnu; fi
-zig build -j4 sql -Dname=target_metadata -Dpoison=true -Doptimize=Debug -Dtarget="$metadata_target" -Dcpu=baseline -p "$work/target-debug"
+# Vary the target CPU and mode without mixing the runner's x86_64 PostgreSQL
+# and libc headers with a different ABI. Never execute the target objects.
+zig build -j4 sql -Dname=target_metadata -Dpoison=true -Doptimize=Debug -Dtarget=x86_64-linux-gnu -Dcpu=baseline -p "$work/target-debug"
 grep -Fq 'CREATE TYPE "node_tag" AS ENUM (' "$work/target-debug/$extension_subdir/target_metadata--1.0.sql"
 grep -Fq "'SelectStmt'" "$work/target-debug/$extension_subdir/target_metadata--1.0.sql"
 grep -F 'CREATE FUNCTION "mode_echo"(integer) RETURNS integer' "$work/target-debug/$extension_subdir/target_metadata--1.0.sql"
@@ -160,11 +157,10 @@ if [[ ${PGZX_DDL_BUILD_ONLY:-0} == 1 ]]; then exit 0; fi
 PRJ_ROOT=$root PG_CONFIG=${PGZX_SOURCE_PG_CONFIG:-$real_pg_config} "$root/dev/bin/pglocal" "$work/pg" >"$work/pglocal.log" 2>&1
 pg=$(realpath "$work/pg/default")
 [[ $pg == "$(realpath "$work/pg")/"* ]]
-# Nix uses its flat override; unpatched PostgreSQL ignores it and relocates pkglibdir.
+# Nix ships pg_config separately from the server binaries. Reuse the relative
+# module path already checked by the staged install, including lib/postgresql.
 export NIX_PGLIBDIR="$pg/lib"
-module_dir=$(realpath -m -- "$("$pg/bin/pg_config" --pkglibdir)")
-# A Nix pg_config may retain its store path; only use the private flat override then.
-if [[ $module_dir != "$pg/"* ]]; then module_dir="$pg/lib"; fi
+module_dir=$pg/$module_subdir
 # Never copy through pglocal's aliases into the source installation or Nix store.
 for dir in "$pg/lib" "$module_dir" "$pg/share/postgresql/extension"; do
 	[[ $(realpath -m -- "$dir") == "$pg/"* ]]
