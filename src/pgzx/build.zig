@@ -147,6 +147,110 @@ pub const Project = struct {
         return lib;
     }
 
+    /// Explicit SQL installation step; never attached to the default install.
+    /// Declarations contain metadata/callbacks only, not the backend root.
+    pub fn installExtensionSql(proj: Project, declarations: LazyPath) *Step {
+        const b = proj.build;
+        for (proj.config.name) |ch| {
+            if (!std.ascii.isAlphanumeric(ch) and ch != '_' and ch != '-')
+                @panic("pgzx.sql.ddl: InvalidSqlPath");
+        }
+        if (proj.config.name.len == 0) @panic("pgzx.sql.ddl: InvalidSqlPath");
+        const dep = b.dependency("pgzx", proj.pgbuild.options);
+        const target = proj.pgbuild.options.target;
+        const optimize = proj.pgbuild.options.optimize;
+        // Reflect the extension's real target/mode without native wrappers/libraries.
+        // Extract constant bytes from its object; never link, load or execute it.
+        const pg = b.createModule(.{
+            .root_source_file = dep.module("pgzx_pgsys").root_source_file,
+            .target = target,
+            .optimize = optimize,
+        });
+        const metadata = b.createModule(.{
+            .root_source_file = dep.module("pgzx").root_source_file,
+            .target = target,
+            .optimize = optimize,
+        });
+        metadata.addImport("pgzx_pgsys", pg);
+        // Share the generated source, not the backend module with its native wrappers.
+        metadata.addAnonymousImport("gen_node_tags", .{
+            .root_source_file = dep.namedLazyPath("gen_node_tags"),
+            .imports = &.{.{ .name = "pgzx_pgsys", .module = pg }},
+        });
+        const items = b.createModule(.{
+            .root_source_file = declarations,
+            .target = target,
+            .optimize = optimize,
+        });
+        items.addImport("pgzx", metadata);
+        var it = proj.options.iterator();
+        while (it.next()) |kv| items.addOptions(kv.key_ptr.*, kv.value_ptr.*);
+        const options = b.addOptions();
+        options.addOption([]const u8, "name", proj.config.name);
+        options.addOption(bool, "verify", false);
+        options.addOption([]const u8, "filename", b.fmt("{s}--{d}.{d}.sql", .{
+            proj.config.name, proj.config.version.major, proj.config.version.minor,
+        }));
+        const data = b.createModule(.{
+            .root_source_file = dep.path("src/pgzx/ddl_metadata.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .pic = true,
+        });
+        data.addImport("pgzx", metadata);
+        data.addImport("declarations", items);
+        data.addOptions("ddl_options", options);
+        // All bytes are comptime; avoid LLVM's descriptor debug-info emission bug
+        // without changing the target mode, PIC/libc flags or debug metadata.
+        const object = b.addObject(.{ .name = "pgzx-sql", .root_module = data, .use_llvm = false });
+        const sql = b.addObjCopy(object.getEmittedBin(), .{
+            .only_section = ".pgzx_sql",
+            .format = .binary,
+            .basename = "extension.sql",
+        });
+        // A no-codegen library check uses the backend artifact context as well as
+        // its target/mode. Refuse any discrepancy before the installer can run.
+        const check_options = b.addOptions();
+        check_options.addOption([]const u8, "name", proj.config.name);
+        check_options.addOption(bool, "verify", true);
+        const check_module = b.createModule(.{
+            .root_source_file = dep.path("src/pgzx/ddl_metadata.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        check_module.addImport("pgzx", metadata);
+        check_module.addImport("declarations", items);
+        check_module.addOptions("ddl_options", check_options);
+        check_module.addAnonymousImport("generated_sql", .{ .root_source_file = sql.getOutput() });
+        const verify = b.addLibrary(.{ .name = "pgzx-sql-check", .root_module = check_module, .linkage = .dynamic });
+        const module = b.createModule(.{
+            .root_source_file = dep.path("src/pgzx/ddl_main.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseFast,
+            .strip = true,
+            .link_libc = true,
+        });
+        module.addAnonymousImport("generated_sql", .{ .root_source_file = sql.getOutput() });
+        module.addOptions("ddl_options", options);
+        const tool = b.addExecutable(.{ .name = "pgzx-ddl", .root_module = module });
+        const run = b.addRunArtifact(tool);
+        run.step.dependOn(&verify.step); // No getEmittedBin: semantic check only.
+        run.has_side_effects = true; // Recheck manual files/destination on cache hits.
+        run.addDirectoryArg2(b.path(proj.config.extension_dir.?), .{ .make_absolute = true });
+        run.addDirectoryArg2(.{ .relative = .{
+            .base = .install_prefix,
+            .sub_path = "",
+        } }, .{ .make_absolute = true });
+        run.addArg(proj.pgbuild.getExtensionDir());
+        switch (proj.pgbuild.project_install) {
+            .pending_dirs => |*dirs| dirs.append(b.allocator, &run.step) catch @panic("OOM"),
+            .checked => |check| run.step.dependOn(check),
+        }
+        return &run.step;
+    }
+
     pub fn installExtensionDir(proj: Project) *Step.InstallDir {
         const b = proj.pgbuild;
         const dir = b.addInstallExtensionDir(proj.config.extension_dir.?);

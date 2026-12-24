@@ -3,18 +3,24 @@ const function = @import("function.zig");
 const fmgr = @import("../fmgr.zig");
 const err = @import("../err.zig");
 
-fn validate(comptime transition: anytype, comptime final: anytype) void {
+pub fn signature(comptime transition: anytype, comptime finalize: anytype) type {
     const Step = function.signature(transition);
-    const Final = function.signature(final);
+    const Final = function.signature(finalize);
     if (Step.inputs.len == 0) @compileError("pgzx.sql: aggregate transition requires a state argument");
     if (Final.inputs.len != 1) @compileError("pgzx.sql: aggregate final requires exactly one state argument");
-    const state = Step.inputs[0];
-    if (state.kind == .void_result or state.kind == .cstring)
+    const State = Step.inputs[0];
+    if (State.kind == .void_result or State.kind == .cstring)
         @compileError("pgzx.sql: aggregate state must be a concrete SQL type");
-    if (state.oid != Step.result.oid or state.oid != Final.inputs[0].oid)
+    if (!State.sameType(Step.result) or !State.sameType(Final.inputs[0]))
         @compileError("pgzx.sql: aggregate transition and final state types must match");
-    if (Step.result.nullable and (!state.nullable or !Final.inputs[0].nullable))
+    if (Step.result.nullable and (!State.nullable or !Final.inputs[0].nullable))
         @compileError("pgzx.sql: nullable aggregate state requires optional transition and final state arguments");
+    return struct {
+        pub const step = Step;
+        pub const final = Final;
+        pub const state = State;
+        pub const inputs = Step.inputs[1..];
+    };
 }
 
 /// Register ordinary aggregate support functions, not a CREATE AGGREGATE DDL.
@@ -25,7 +31,7 @@ fn validate(comptime transition: anytype, comptime final: anytype) void {
 /// No internal state, window, combine/serialization, or moving-aggregate mode.
 /// FunctionCallInfo injection and error unions follow sql.function's contract.
 pub inline fn aggregate(comptime transition_name: []const u8, comptime transition: anytype, comptime final_name: []const u8, comptime final: anytype) void {
-    comptime validate(transition, final);
+    _ = signature(transition, final);
     register(transition_name, transition);
     register(final_name, final);
 }

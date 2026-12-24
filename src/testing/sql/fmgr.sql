@@ -343,6 +343,41 @@ END $$;
 ROLLBACK;
 
 BEGIN;
+SET LOCAL IntervalStyle TO postgres;
+CREATE FUNCTION pgzx_native_echo_interval(interval) RETURNS interval AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_native_echo_inet(inet) RETURNS inet AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_native_echo_cidr(cidr) RETURNS cidr AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_native_parse_interval(text) RETURNS interval AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_native_parse_inet(text) RETURNS inet AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_native_parse_cidr(text) RETURNS cidr AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_native_wrong_interval(text) RETURNS interval AS '$libdir/pgzx_unit','pgzx_native_echo_interval' LANGUAGE C;
+CREATE FUNCTION pgzx_native_wrong_inet(text) RETURNS inet AS '$libdir/pgzx_unit','pgzx_native_echo_inet' LANGUAGE C;
+CREATE FUNCTION pgzx_native_wrong_cidr(text) RETURNS cidr AS '$libdir/pgzx_unit','pgzx_native_echo_cidr' LANGUAGE C;
+DO $$
+BEGIN
+  IF pgzx_native_echo_interval(NULL) IS NOT NULL
+     OR pgzx_native_echo_inet(NULL) IS NOT NULL
+     OR pgzx_native_echo_cidr(NULL) IS NOT NULL
+     OR pgzx_native_echo_interval('1 year 2 mons -3 days 00:00:00.000007'::interval)
+          IS DISTINCT FROM '1 year 2 mons -3 days 00:00:00.000007'::interval
+     OR pgzx_native_parse_interval('1 year 2 mons -3 days 00:00:00.000007')
+          IS DISTINCT FROM '1 year 2 mons -3 days 00:00:00.000007'::interval
+     OR pgzx_native_echo_inet('192.0.2.129/25'::inet) IS DISTINCT FROM '192.0.2.129/25'::inet
+     OR pgzx_native_parse_inet('192.0.2.129/25') IS DISTINCT FROM '192.0.2.129/25'::inet
+     OR pgzx_native_echo_cidr('2001:db8::/64'::cidr) IS DISTINCT FROM '2001:db8::/64'::cidr
+     OR pgzx_native_parse_cidr('2001:db8::/64') IS DISTINCT FROM '2001:db8::/64'::cidr THEN
+    RAISE EXCEPTION 'native interval or network function differs';
+  END IF;
+  BEGIN PERFORM pgzx_native_wrong_interval(NULL::text); RAISE EXCEPTION 'wrong interval input accepted'; EXCEPTION WHEN SQLSTATE '42804' THEN NULL; END;
+  BEGIN PERFORM pgzx_native_wrong_inet(NULL::text); RAISE EXCEPTION 'wrong inet input accepted'; EXCEPTION WHEN SQLSTATE '42804' THEN NULL; END;
+  BEGIN PERFORM pgzx_native_wrong_cidr(NULL::text); RAISE EXCEPTION 'wrong cidr input accepted'; EXCEPTION WHEN SQLSTATE '42804' THEN NULL; END;
+  BEGIN PERFORM pgzx_native_parse_inet('not-an-address'); RAISE EXCEPTION 'bad inet accepted'; EXCEPTION WHEN SQLSTATE '22P02' THEN NULL; END;
+  BEGIN PERFORM pgzx_native_parse_cidr('not-an-address'); RAISE EXCEPTION 'bad cidr accepted'; EXCEPTION WHEN SQLSTATE '22P02' THEN NULL; END;
+END
+$$;
+ROLLBACK;
+
+BEGIN;
 CREATE FUNCTION pgzx_arrays_echo_int4(integer[]) RETURNS integer[] AS '$libdir/pgzx_unit','pgzx_arrays_echo_int4' LANGUAGE C;
 CREATE FUNCTION pgzx_arrays_echo_text(text[]) RETURNS text[] AS '$libdir/pgzx_unit','pgzx_arrays_echo_text' LANGUAGE C;
 CREATE FUNCTION pgzx_arrays_echo_bytea(bytea[]) RETURNS bytea[] AS '$libdir/pgzx_unit','pgzx_arrays_echo_bytea' LANGUAGE C;
@@ -856,5 +891,316 @@ BEGIN
      OR (SELECT count(*) FROM pgzx_trigger_log) <> 5 OR (SELECT count(*) FROM pg_cursors) <> portals THEN
     RAISE EXCEPTION 'recovery after genuine rethrow failed';
   END IF;
+END $$;
+ROLLBACK;
+-- Qualified enum labels through handwritten SQL functions, sets, aggregates and triggers.
+BEGIN;
+CREATE SCHEMA a;
+CREATE SCHEMA b;
+CREATE TYPE a.mood AS ENUM ('ok','sad','surprised');
+CREATE TYPE b.mood AS ENUM ('sad','ok');
+CREATE DOMAIN a.mood_domain AS a.mood;
+CREATE FUNCTION pgzx_named_calls() RETURNS integer AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_named_echo(a.mood) RETURNS a.mood AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_named_domain(a.mood_domain) RETURNS a.mood AS '$libdir/pgzx_unit','pgzx_named_echo' LANGUAGE C;
+CREATE FUNCTION pgzx_named_array(a.mood[]) RETURNS a.mood[] AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_named_set(a.mood) RETURNS SETOF a.mood AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_named_row(a.mood,a.mood[]) RETURNS TABLE(mood a.mood,moods a.mood[]) AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_named_empty() RETURNS SETOF a.mood AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_named_step(a.mood,a.mood) RETURNS a.mood AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_named_final(a.mood) RETURNS a.mood AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE AGGREGATE pgzx_named_last(a.mood) (SFUNC=pgzx_named_step,STYPE=a.mood,FINALFUNC=pgzx_named_final);
+CREATE FUNCTION pgzx_named_trigger() RETURNS trigger AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE TABLE pgzx_named_target(mood a.mood,moods a.mood[]);
+CREATE TRIGGER named BEFORE INSERT ON pgzx_named_target FOR EACH ROW EXECUTE FUNCTION pgzx_named_trigger();
+DO $$
+BEGIN
+  IF pgzx_named_echo('sad')::text IS DISTINCT FROM 'sad' OR pgzx_named_echo('ok')::text IS DISTINCT FROM 'ok'
+     OR pgzx_named_echo(NULL) IS NOT NULL OR pgzx_named_domain(NULL) IS NOT NULL
+     OR pgzx_named_domain('sad')::text IS DISTINCT FROM 'sad'
+     OR pgzx_named_array('[0:2]={sad,NULL,ok}'::a.mood[]) IS DISTINCT FROM '[0:2]={sad,NULL,ok}'::a.mood[]
+     OR pgzx_named_array(NULL) IS NOT NULL
+     OR (SELECT array_agg(v::text ORDER BY v::text) FROM pgzx_named_set('sad') v) IS DISTINCT FROM ARRAY['sad',NULL]::text[]
+     OR (SELECT count(*) FROM pgzx_named_set(NULL) v WHERE v IS NULL) <> 2
+     OR (SELECT count(*) FROM pgzx_named_empty()) <> 0
+     OR (SELECT mood::text FROM pgzx_named_row('sad',ARRAY['ok',NULL]::a.mood[])) IS DISTINCT FROM 'sad'
+     OR (SELECT moods FROM pgzx_named_row(NULL,ARRAY['ok',NULL]::a.mood[])) IS DISTINCT FROM ARRAY['ok',NULL]::a.mood[]
+     OR (SELECT pgzx_named_last(v ORDER BY n)::text FROM (VALUES (1,'ok'::a.mood),(2,NULL),(3,'sad')) t(n,v)) IS DISTINCT FROM 'sad'
+  THEN RAISE EXCEPTION 'enum labels, arrays, sets or aggregate differ from SQL literals'; END IF;
+END $$;
+SET LOCAL search_path TO b,a,public;
+DO $$
+BEGIN
+  IF public.pgzx_named_echo('sad'::a.mood)::text IS DISTINCT FROM 'sad'
+     OR public.pgzx_named_array(ARRAY['ok',NULL]::a.mood[]) IS DISTINCT FROM ARRAY['ok',NULL]::a.mood[]
+  THEN RAISE EXCEPTION 'enum identity followed search_path'; END IF;
+END $$;
+SET LOCAL search_path TO public;
+INSERT INTO pgzx_named_target VALUES ('sad',ARRAY['sad',NULL]::a.mood[]),(NULL,NULL);
+DO $$
+BEGIN
+  IF (SELECT count(*) FROM pgzx_named_target WHERE mood::text='ok' AND moods IS NOT DISTINCT FROM ARRAY['sad',NULL]::a.mood[]) <> 1
+     OR (SELECT count(*) FROM pgzx_named_target WHERE mood IS NULL AND moods IS NULL) <> 1
+  THEN RAISE EXCEPTION 'enum trigger read/write differs'; END IF;
+END $$;
+CREATE FUNCTION pgzx_named_bad_arg(b.mood) RETURNS a.mood AS '$libdir/pgzx_unit','pgzx_named_echo' LANGUAGE C;
+CREATE FUNCTION pgzx_named_bad_result(a.mood) RETURNS b.mood AS '$libdir/pgzx_unit','pgzx_named_echo' LANGUAGE C;
+CREATE FUNCTION pgzx_named_bad_domain(a.mood) RETURNS a.mood_domain AS '$libdir/pgzx_unit','pgzx_named_echo' LANGUAGE C;
+CREATE FUNCTION pgzx_named_bad_array_arg(b.mood[]) RETURNS a.mood[] AS '$libdir/pgzx_unit','pgzx_named_array' LANGUAGE C;
+CREATE FUNCTION pgzx_named_bad_array_result(a.mood[]) RETURNS b.mood[] AS '$libdir/pgzx_unit','pgzx_named_array' LANGUAGE C;
+CREATE FUNCTION pgzx_named_bad_set(a.mood) RETURNS SETOF b.mood AS '$libdir/pgzx_unit','pgzx_named_set' LANGUAGE C;
+CREATE FUNCTION pgzx_named_bad_set_arg(b.mood) RETURNS SETOF a.mood AS '$libdir/pgzx_unit','pgzx_named_set' LANGUAGE C;
+CREATE FUNCTION pgzx_named_bad_empty() RETURNS SETOF b.mood AS '$libdir/pgzx_unit','pgzx_named_empty' LANGUAGE C;
+CREATE FUNCTION pgzx_named_bad_row(a.mood,a.mood[]) RETURNS TABLE(mood a.mood,moods b.mood[]) AS '$libdir/pgzx_unit','pgzx_named_row' LANGUAGE C;
+CREATE FUNCTION pgzx_named_bad_step(a.mood,b.mood) RETURNS a.mood AS '$libdir/pgzx_unit','pgzx_named_step' LANGUAGE C;
+CREATE AGGREGATE pgzx_named_bad_last(b.mood) (SFUNC=pgzx_named_bad_step,STYPE=a.mood,FINALFUNC=pgzx_named_final,INITCOND='ok');
+CREATE FUNCTION pgzx_named_bad_final(a.mood) RETURNS b.mood AS '$libdir/pgzx_unit','pgzx_named_final' LANGUAGE C;
+CREATE AGGREGATE pgzx_named_bad_final_last(a.mood) (SFUNC=pgzx_named_step,STYPE=a.mood,FINALFUNC=pgzx_named_bad_final,INITCOND='ok');
+DO $$
+DECLARE command text; before_calls integer;
+BEGIN
+  FOREACH command IN ARRAY ARRAY[
+    'SELECT pgzx_named_bad_arg(NULL)',
+    'SELECT pgzx_named_bad_arg(''sad'')',
+    'SELECT pgzx_named_bad_result(NULL)',
+    'SELECT pgzx_named_bad_result(''sad'')',
+    'SELECT pgzx_named_bad_domain(NULL)',
+    'SELECT pgzx_named_bad_domain(''sad'')',
+    'SELECT pgzx_named_bad_array_arg(NULL)',
+    'SELECT pgzx_named_bad_array_arg(ARRAY[''sad'']::b.mood[])',
+    'SELECT pgzx_named_bad_array_result(NULL)',
+    'SELECT pgzx_named_bad_array_result(ARRAY[''sad'']::a.mood[])',
+    'SELECT * FROM pgzx_named_bad_set(NULL)',
+    'SELECT * FROM pgzx_named_bad_set(''sad'')',
+    'SELECT * FROM pgzx_named_bad_set_arg(NULL)',
+    'SELECT * FROM pgzx_named_bad_empty()',
+    'SELECT * FROM pgzx_named_bad_row(NULL,NULL)',
+    'SELECT pgzx_named_bad_last(NULL::b.mood)',
+    'SELECT pgzx_named_bad_final_last(v) FROM (SELECT NULL::a.mood v WHERE false) t'
+  ] LOOP
+    before_calls := pgzx_named_calls();
+    BEGIN EXECUTE command; RAISE EXCEPTION 'named declaration mismatch accepted: %',command;
+    EXCEPTION WHEN datatype_mismatch THEN NULL; END;
+    IF pgzx_named_calls() <> before_calls THEN RAISE EXCEPTION 'callback entered before type validation: %',command; END IF;
+  END LOOP;
+  FOREACH command IN ARRAY ARRAY[
+    'SELECT pgzx_named_echo(''surprised'')',
+    'SELECT pgzx_named_array(ARRAY[''surprised'']::a.mood[])',
+    'SELECT * FROM pgzx_named_set(''surprised'')'
+  ] LOOP
+    before_calls := pgzx_named_calls();
+    BEGIN EXECUTE command; RAISE EXCEPTION 'unknown enum label accepted';
+    EXCEPTION WHEN invalid_text_representation THEN
+      IF SQLERRM IS DISTINCT FROM 'SQL conversion failed: UnknownEnumLabel' THEN RAISE; END IF;
+    END;
+    IF pgzx_named_calls() <> before_calls THEN RAISE EXCEPTION 'callback entered before label validation'; END IF;
+  END LOOP;
+END $$;
+CREATE TABLE pgzx_named_wrong_target(mood b.mood,moods a.mood[]);
+CREATE TRIGGER named BEFORE INSERT ON pgzx_named_wrong_target FOR EACH ROW EXECUTE FUNCTION pgzx_named_trigger();
+CREATE TABLE pgzx_named_wrong_array(mood a.mood,moods b.mood[]);
+CREATE TRIGGER named BEFORE INSERT ON pgzx_named_wrong_array FOR EACH ROW EXECUTE FUNCTION pgzx_named_trigger();
+DO $$
+BEGIN
+  BEGIN INSERT INTO pgzx_named_wrong_target VALUES(NULL,NULL); RAISE EXCEPTION 'wrong trigger enum NULL accepted';
+  EXCEPTION WHEN datatype_mismatch THEN NULL; END;
+  BEGIN INSERT INTO pgzx_named_wrong_array VALUES(NULL,NULL); RAISE EXCEPTION 'wrong trigger enum array NULL accepted';
+  EXCEPTION WHEN datatype_mismatch THEN NULL; END;
+END $$;
+ROLLBACK;
+
+-- Named records use native composite Datums; named SETOF expands attributes.
+BEGIN;
+CREATE SCHEMA a;
+CREATE SCHEMA b;
+CREATE TYPE a.pair AS (n integer,t text);
+CREATE TYPE b.pair AS (n integer,t text);
+CREATE TYPE a.other_pair AS (n integer,t text);
+CREATE TYPE a.box AS (pair a.pair);
+CREATE TYPE a.mood AS ENUM ('ok','sad','surprised');
+CREATE TYPE a.basket AS (pair a.pair,mood a.mood,texts text[],bytes bytea,json jsonb,number numeric);
+CREATE DOMAIN a.pair_domain AS a.pair;
+CREATE FUNCTION pgzx_composite_calls() RETURNS integer AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_composite_echo(a.pair) RETURNS a.pair AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_composite_domain(a.pair_domain) RETURNS a.pair AS '$libdir/pgzx_unit','pgzx_composite_echo' LANGUAGE C;
+CREATE FUNCTION pgzx_composite_basket(a.basket) RETURNS a.basket AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_composite_set(a.pair) RETURNS SETOF a.pair AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_composite_empty() RETURNS SETOF a.pair AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_composite_field(a.pair) RETURNS TABLE(pair a.pair,ordinal integer) AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_composite_one_field(a.pair) RETURNS TABLE(pair a.pair) AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_composite_expired() RETURNS a.pair AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_composite_changed(integer) RETURNS SETOF a.pair AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_composite_nested_changed(boolean) RETURNS SETOF a.box AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_composite_borrowed_set() RETURNS SETOF a.pair AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE TABLE a.toasted(v a.pair);
+ALTER TABLE a.toasted ALTER v SET STORAGE EXTERNAL;
+INSERT INTO a.toasted VALUES(ROW(7,repeat('z',65536)));
+DO $$
+BEGIN
+  -- Casts to text distinguish a present all-NULL tuple from SQL NULL.
+  IF pgzx_composite_echo(ROW(NULL,NULL))::text IS DISTINCT FROM '(,)'
+     OR pgzx_composite_echo(NULL)::text IS DISTINCT FROM NULL::text
+     OR pgzx_composite_domain(ROW(7,'first'))::text IS DISTINCT FROM '(7,first)'
+     OR pgzx_composite_domain(NULL)::text IS DISTINCT FROM NULL::text
+     OR (SELECT length((pgzx_composite_echo(v)).t) FROM a.toasted) IS DISTINCT FROM 65536
+     OR (SELECT array_agg(n ORDER BY n) FROM pgzx_composite_set(ROW(7,'first'))) IS DISTINCT FROM ARRAY[7,9]
+     OR (SELECT count(*) FROM pgzx_composite_empty()) <> 0
+     OR (SELECT count(*) FROM (SELECT pgzx_composite_set(ROW(7,'first')) p) r WHERE (p).n IN (7,9)) <> 2
+     OR (SELECT pair::text FROM pgzx_composite_field(ROW(NULL,NULL)) WHERE ordinal=1) IS DISTINCT FROM '(,)'
+     OR (SELECT pair::text FROM pgzx_composite_field(ROW(7,'first')) WHERE ordinal=2) IS DISTINCT FROM NULL::text
+     OR (SELECT n FROM pgzx_composite_one_field(ROW(7,'first'))) IS DISTINCT FROM 7
+     OR (SELECT array_agg(pair::text ORDER BY pair::text) FROM pgzx_composite_nested_changed(false))
+          IS DISTINCT FROM ARRAY['(7,first)',NULL]::text[]
+     OR (pgzx_composite_basket(ROW(ROW(7,'first')::a.pair,'sad',ARRAY['first',NULL,'last'],decode('00ff00','hex'),'{"x":1}',9007199254740993.0100))).texts
+          IS DISTINCT FROM ARRAY['first',NULL,'last']
+  THEN RAISE EXCEPTION 'named composite round trip or SETOF layout differs'; END IF;
+END $$;
+CREATE FUNCTION pgzx_composite_bad_arg(b.pair) RETURNS a.pair AS '$libdir/pgzx_unit','pgzx_composite_echo' LANGUAGE C;
+CREATE FUNCTION pgzx_composite_bad_schema(a.pair) RETURNS b.pair AS '$libdir/pgzx_unit','pgzx_composite_echo' LANGUAGE C;
+CREATE FUNCTION pgzx_composite_bad_name(a.pair) RETURNS a.other_pair AS '$libdir/pgzx_unit','pgzx_composite_echo' LANGUAGE C;
+CREATE FUNCTION pgzx_composite_bad_domain(a.pair) RETURNS a.pair_domain AS '$libdir/pgzx_unit','pgzx_composite_echo' LANGUAGE C;
+CREATE FUNCTION pgzx_composite_bad_empty() RETURNS SETOF b.pair AS '$libdir/pgzx_unit','pgzx_composite_empty' LANGUAGE C;
+CREATE FUNCTION pgzx_composite_bad_field(a.pair) RETURNS TABLE(pair b.pair,ordinal integer) AS '$libdir/pgzx_unit','pgzx_composite_field' LANGUAGE C;
+CREATE FUNCTION pgzx_composite_bad_record() RETURNS SETOF record AS '$libdir/pgzx_unit','pgzx_composite_empty' LANGUAGE C;
+DO $$
+DECLARE command text; before_calls integer := pgzx_composite_calls();
+BEGIN
+  FOREACH command IN ARRAY ARRAY[
+    'SELECT pgzx_composite_bad_arg(NULL)', 'SELECT pgzx_composite_bad_arg(ROW(7,''first''))',
+    'SELECT pgzx_composite_bad_schema(NULL)', 'SELECT pgzx_composite_bad_name(NULL)',
+    'SELECT pgzx_composite_bad_domain(NULL)', 'SELECT pgzx_composite_bad_domain(ROW(7,''first''))',
+    'SELECT * FROM pgzx_composite_bad_empty()', 'SELECT pgzx_composite_bad_empty()',
+    'SELECT * FROM pgzx_composite_bad_field(NULL)',
+    'SELECT * FROM pgzx_composite_bad_record() AS r(n integer,t varchar(3))'
+  ] LOOP
+    BEGIN EXECUTE command; RAISE EXCEPTION 'bad composite declaration accepted: %',command;
+    EXCEPTION WHEN datatype_mismatch THEN NULL; END;
+    IF pgzx_composite_calls() <> before_calls THEN RAISE EXCEPTION 'composite callback entered before validation'; END IF;
+  END LOOP;
+  BEGIN PERFORM pgzx_composite_expired(); RAISE EXCEPTION 'expired record accepted';
+  EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
+  BEGIN PERFORM * FROM pgzx_composite_borrowed_set(); RAISE EXCEPTION 'expired SETOF record accepted';
+  EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
+  BEGIN PERFORM pgzx_composite_basket(ROW(NULL,'surprised',NULL,NULL,NULL,NULL)); RAISE EXCEPTION 'unknown nested enum accepted';
+  EXCEPTION WHEN invalid_text_representation THEN NULL; END;
+  IF pgzx_composite_calls() <> before_calls THEN RAISE EXCEPTION 'nested codec error entered callback'; END IF;
+END $$;
+DROP TABLE a.toasted;
+DO $$ BEGIN
+  BEGIN PERFORM * FROM pgzx_composite_changed(0); RAISE EXCEPTION 'changed named layout bypassed NULL output gate';
+  EXCEPTION WHEN datatype_mismatch THEN NULL; END;
+  BEGIN PERFORM * FROM pgzx_composite_changed(1); RAISE EXCEPTION 'replaced named identity bypassed NULL output gate';
+  EXCEPTION WHEN datatype_mismatch THEN NULL; END;
+  BEGIN PERFORM * FROM pgzx_composite_nested_changed(true); RAISE EXCEPTION 'replaced named child bypassed retained descriptor NULL output gate';
+  EXCEPTION WHEN SQLSTATE '42804' THEN NULL; END;
+END $$;
+DO $$
+DECLARE command text; before_calls integer := pgzx_composite_calls();
+BEGIN
+  -- Ordinary transactional DDL exercises the resolver before NULL and empty SRF.
+  FOREACH command IN ARRAY ARRAY[
+    'ALTER TYPE a.pair RENAME ATTRIBUTE t TO label',
+    'ALTER TYPE a.pair ALTER ATTRIBUTE n TYPE bigint',
+    'ALTER TYPE a.pair DROP ATTRIBUTE t',
+    'ALTER TYPE a.pair ADD ATTRIBUTE extra integer'
+  ] LOOP
+    BEGIN
+      EXECUTE command;
+      BEGIN PERFORM pgzx_composite_echo(NULL); RAISE EXCEPTION 'NULL bypassed composite layout';
+      EXCEPTION WHEN datatype_mismatch THEN NULL; END;
+      BEGIN PERFORM * FROM pgzx_composite_empty(); RAISE EXCEPTION 'empty SRF bypassed composite layout';
+      EXCEPTION WHEN datatype_mismatch THEN NULL; END;
+      IF pgzx_composite_calls() <> before_calls THEN RAISE EXCEPTION 'bad layout entered callback'; END IF;
+      RAISE EXCEPTION 'rollback fixture' USING ERRCODE='Z0001';
+    EXCEPTION WHEN SQLSTATE 'Z0001' THEN NULL; END;
+  END LOOP;
+END $$;
+ROLLBACK;
+
+-- Custom base types: explicit bytes, typed shell I/O, and independent literals.
+BEGIN;
+SET LOCAL client_min_messages = error;
+CREATE SCHEMA a;
+CREATE SCHEMA b;
+CREATE TYPE a.token;
+CREATE FUNCTION a.token_in(cstring) RETURNS a.token AS '$libdir/pgzx_unit','pgzx_token_in' LANGUAGE C STRICT;
+CREATE FUNCTION a.token_out(a.token) RETURNS cstring AS '$libdir/pgzx_unit','pgzx_token_out' LANGUAGE C STRICT;
+CREATE TYPE a.token (INPUT=a.token_in, OUTPUT=a.token_out, INTERNALLENGTH=4, ALIGNMENT=int4);
+CREATE TYPE a.packet;
+CREATE FUNCTION a.packet_in(cstring) RETURNS a.packet AS '$libdir/pgzx_unit','pgzx_packet_in' LANGUAGE C STRICT;
+CREATE FUNCTION a.packet_out(a.packet) RETURNS cstring AS '$libdir/pgzx_unit','pgzx_packet_out' LANGUAGE C STRICT;
+CREATE TYPE a.packet (INPUT=a.packet_in, OUTPUT=a.packet_out, INTERNALLENGTH=variable, ALIGNMENT=double, STORAGE=extended);
+CREATE DOMAIN a.token_domain AS a.token;
+CREATE TYPE b.token AS ENUM ('wrong');
+CREATE TYPE a.parcel AS (token a.token,packets a.packet[]);
+CREATE TYPE a.envelope AS (parcel a.parcel);
+CREATE FUNCTION pgzx_custom_token(a.token) RETURNS a.token AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_custom_packet(a.packet) RETURNS a.packet AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_custom_token_value(a.token) RETURNS integer AS '$libdir/pgzx_unit' LANGUAGE C STRICT;
+CREATE FUNCTION pgzx_custom_packet_length(a.packet) RETURNS integer AS '$libdir/pgzx_unit' LANGUAGE C STRICT;
+CREATE FUNCTION pgzx_custom_envelope(a.envelope) RETURNS a.envelope AS '$libdir/pgzx_unit' LANGUAGE C STRICT;
+CREATE FUNCTION pgzx_custom_uuid(uuid) RETURNS uuid AS '$libdir/pgzx_unit' LANGUAGE C STRICT;
+CREATE FUNCTION pgzx_custom_expired() RETURNS a.packet AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_custom_bad_length() RETURNS uuid AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_custom_decode_error(text) RETURNS void AS '$libdir/pgzx_unit' LANGUAGE C STRICT;
+CREATE FUNCTION custom_domain(a.token_domain) RETURNS a.token AS '$libdir/pgzx_unit','pgzx_custom_token' LANGUAGE C;
+CREATE TABLE a.toasted(v a.packet);
+ALTER TABLE a.toasted ALTER v SET STORAGE EXTERNAL;
+INSERT INTO a.toasted VALUES (repeat('00ff10a5',8192)::a.packet),('a10b00ff');
+DO $$
+BEGIN
+  IF pgzx_custom_token_value('305419896') IS DISTINCT FROM 305419896
+     OR pgzx_custom_token_value('-19088743') IS DISTINCT FROM -19088743
+     OR pgzx_custom_token('16909060')::text IS DISTINCT FROM '16909060'
+     OR a.token_out('305419896')::text IS DISTINCT FROM '305419896'
+     OR a.token_in('-19088743')::text IS DISTINCT FROM '-19088743'
+     OR pgzx_custom_token(NULL) IS NOT NULL OR custom_domain(NULL) IS NOT NULL
+     OR custom_domain('305419896')::text IS DISTINCT FROM '305419896'
+     OR pgzx_custom_packet(NULL) IS NOT NULL
+     OR pgzx_custom_packet('00ff10a5')::text IS DISTINCT FROM '00ff10a5'
+     OR pgzx_custom_packet('')::text IS DISTINCT FROM ''
+     OR a.packet_out('a10b00ff')::text IS DISTINCT FROM 'a10b00ff'
+     OR (SELECT max(pgzx_custom_packet_length(pgzx_custom_packet(v))) FROM a.toasted) IS DISTINCT FROM 32768
+     OR (SELECT min(pgzx_custom_packet_length(pgzx_custom_packet(v))) FROM a.toasted) IS DISTINCT FROM 4
+     OR pgzx_custom_uuid('01234567-89ab-cdef-1032-547698badcfe')::text IS DISTINCT FROM '01234567-89ab-cdef-1032-547698badcfe'
+     OR ((pgzx_custom_envelope(ROW(ROW('305419896',ARRAY['a10b00ff',NULL]::a.packet[])::a.parcel))).parcel).packets[1]::text IS DISTINCT FROM 'a10b00ff'
+     OR ((pgzx_custom_envelope(ROW(ROW('-19088743',ARRAY['a10b00ff',NULL]::a.packet[])::a.parcel))).parcel).token::text IS DISTINCT FROM '-19088743'
+  THEN RAISE EXCEPTION 'custom base type literal, FMGR, or nested layout differs'; END IF;
+END $$;
+CREATE FUNCTION custom_bad_arg(b.token) RETURNS a.token AS '$libdir/pgzx_unit','pgzx_custom_token' LANGUAGE C;
+CREATE FUNCTION custom_bad_result(a.token) RETURNS a.token_domain AS '$libdir/pgzx_unit','pgzx_custom_token' LANGUAGE C;
+CREATE FUNCTION custom_bad_input(text) RETURNS a.token AS '$libdir/pgzx_unit','pgzx_token_in' LANGUAGE C STRICT;
+CREATE FUNCTION custom_bad_output(a.token) RETURNS text AS '$libdir/pgzx_unit','pgzx_token_out' LANGUAGE C STRICT;
+CREATE FUNCTION custom_nonstrict_in(cstring) RETURNS a.token AS '$libdir/pgzx_unit','pgzx_token_in' LANGUAGE C;
+CREATE FUNCTION custom_nonstrict_out(a.token) RETURNS cstring AS '$libdir/pgzx_unit','pgzx_token_out' LANGUAGE C;
+DO $$
+DECLARE command text;
+BEGIN
+  FOREACH command IN ARRAY ARRAY[
+    'SELECT custom_bad_arg(NULL)', 'SELECT custom_bad_arg(''wrong'')',
+    'SELECT custom_bad_result(NULL)', 'SELECT custom_bad_result(''305419896'')',
+    'SELECT custom_bad_input(''305419896'')', 'SELECT custom_bad_output(''305419896'')',
+    'SELECT custom_nonstrict_in(''305419896'')', 'SELECT custom_nonstrict_out(''305419896'')'
+  ] LOOP
+    BEGIN EXECUTE command; RAISE EXCEPTION 'bad custom signature accepted: %',command;
+    EXCEPTION WHEN SQLSTATE '42804' THEN NULL; END;
+  END LOOP;
+  FOR i IN 1..10 LOOP
+    BEGIN PERFORM a.token_in('not-an-integer'); RAISE EXCEPTION 'invalid token accepted';
+    EXCEPTION WHEN SQLSTATE '22P02' THEN NULL; END;
+    BEGIN PERFORM a.token_in('2147483648'); RAISE EXCEPTION 'token overflow accepted';
+    EXCEPTION WHEN SQLSTATE '22003' THEN NULL; END;
+    BEGIN PERFORM a.packet_in('zz'); RAISE EXCEPTION 'invalid packet accepted';
+    EXCEPTION WHEN SQLSTATE '22P02' THEN NULL; END;
+    BEGIN PERFORM a.packet_in('a'); RAISE EXCEPTION 'odd packet accepted';
+    EXCEPTION WHEN SQLSTATE '22P02' THEN NULL; END;
+    IF pgzx_custom_token_value('305419896') IS DISTINCT FROM 305419896 THEN RAISE EXCEPTION 'repeated custom errors corrupted state'; END IF;
+  END LOOP;
+  BEGIN PERFORM pgzx_custom_bad_length(); RAISE EXCEPTION 'wrong fixed byte length accepted';
+  EXCEPTION WHEN SQLSTATE '22P03' THEN NULL; END;
+  BEGIN PERFORM pgzx_custom_decode_error('native bytes'); RAISE EXCEPTION 'decode hook error swallowed';
+  EXCEPTION WHEN SQLSTATE '22P03' THEN NULL; END;
+  BEGIN PERFORM pgzx_custom_expired(); RAISE EXCEPTION 'expired custom bytes accepted';
+  EXCEPTION WHEN SQLSTATE '22023' THEN NULL; END;
 END $$;
 ROLLBACK;

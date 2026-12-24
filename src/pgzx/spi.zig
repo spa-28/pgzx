@@ -83,13 +83,13 @@ pub const Session = struct {
 
     pub fn prepare(self: Session, comptime Params: type, statement: [:0]const u8) !Plan(Params) {
         _ = try self.frame();
-        var types = Plan(Params).parameter_types;
+        var types = try Plan(Params).resolveParameters();
         const old = pg.MemoryContextSwitchTo(self.work);
         defer _ = pg.MemoryContextSwitchTo(old);
         const handle = try runCommand(pg.SPI_prepare_cursor, .{ statement.ptr, @as(c_int, types.len), if (types.len == 0) null else &types, pg.CURSOR_OPT_NO_SCROLL });
         try checkStatus(pg.SPI_result);
         if (handle == null) return error.SPIArgument;
-        return .{ .session = self, .handle = handle };
+        return .{ .session = self, .handle = handle, .parameter_types = types };
     }
 
     pub fn query(self: Session, statement: [:0]const u8, options: ExecOptions) SPIError!Rows {
@@ -218,27 +218,30 @@ pub fn Plan(comptime Params: type) type {
     };
     const fields = info.field_names;
     if (fields.len > std.math.maxInt(c_int)) @compileError("too many SPI parameters");
-    const types = comptime blk: {
-        var result: [fields.len]pg.Oid = undefined;
-        for (info.field_types, info.field_attrs, 0..) |T, attrs, i| {
+    comptime {
+        for (info.field_types, info.field_attrs) |T, attrs| {
             if (attrs.@"comptime") @compileError("SPI parameter fields cannot be comptime");
             const descriptor = codec.describe(T) orelse @compileError("unsupported SPI parameter: " ++ @typeName(T));
             if (descriptor.kind == .void_result) @compileError("void cannot be a SPI parameter");
-            result[i] = descriptor.oid;
         }
-        break :blk result;
-    };
+    }
     return struct {
         session: Session,
         handle: pg.SPIPlanPtr,
+        parameter_types: [fields.len]pg.Oid,
 
         const Self = @This();
-        const parameter_types = types;
+
+        fn resolveParameters() ![fields.len]pg.Oid {
+            var types: [fields.len]pg.Oid = undefined;
+            inline for (info.field_types, 0..) |T, i| types[i] = try codec.resolve(T);
+            return types;
+        }
         const Bind = struct {
             values: [fields.len]pg.Datum,
             nulls: [fields.len]u8,
 
-            fn init(params: Params, context: pg.MemoryContext) !@This() {
+            fn init(params: Params, types: [fields.len]pg.Oid, context: pg.MemoryContext) !@This() {
                 var result: @This() = undefined;
                 inline for (fields, 0..) |field, i| {
                     const value = try codec.encode(info.field_types[i], @field(params, field), types[i], context);
@@ -253,6 +256,11 @@ pub fn Plan(comptime Params: type) type {
             if (self.handle == null) return error.SPIClosed;
             _ = try self.session.frame();
             if (options.limit < 0) return error.SPIInvalidCount;
+            // A re-created named type must not silently rebind an old plan,
+            // even when its parameter is NULL and has no payload to inspect.
+            inline for (info.field_types, 0..) |T, i| {
+                if (self.parameter_types[i] != try codec.resolve(T)) return error.SqlTypeMismatch;
+            }
         }
 
         pub fn query(self: *Self, params: Params, options: PlanOptions) !Rows {
@@ -263,7 +271,7 @@ pub fn Plan(comptime Params: type) type {
             try self.check(options);
             var scratch = try mem.createAllocSetContext("pgzx SPI bind", .{ .parent = self.session.work });
             defer scratch.deinit();
-            var bind = try Bind.init(params, scratch.context());
+            var bind = try Bind.init(params, self.parameter_types, scratch.context());
             // Never enter SPI with CurrentMemoryContext pointing into bind
             // scratch: err.wrap restores its entry context after the call.
             const old = pg.MemoryContextSwitchTo(self.session.work);
@@ -291,7 +299,7 @@ pub fn Plan(comptime Params: type) type {
             if (!is_cursor) return error.SPINotCursor;
             var scratch = try mem.createAllocSetContext("pgzx SPI bind", .{ .parent = self.session.work });
             defer scratch.deinit();
-            var bind = try Bind.init(params, scratch.context());
+            var bind = try Bind.init(params, self.parameter_types, scratch.context());
             var bound = mem.MemoryContextAllocator.init(self.session.work, .{});
             const link = try bound.allocator().create(CursorLink);
             errdefer bound.allocator().destroy(link);
@@ -547,7 +555,7 @@ pub const Rows = struct {
     /// Keep Rows in place; it owns both the tuple table and borrowed scratch.
     pub fn getBorrowed(self: *Rows, comptime T: type, col: c_int) !T {
         if (self.row < 0) return error.SPIInvalidRowIndex;
-        const entry = try cell(self.spi_frame, @intCast(self.row), col);
+        const entry = try cell(T, self.spi_frame, @intCast(self.row), col);
         if (self.scratch == null)
             self.scratch = try mem.createAllocSetContext("pgzx SPI borrow", .{ .parent = self.spi_frame.work });
         const target = self.scratch.?.context();
@@ -616,7 +624,7 @@ const Cell = struct {
     oid: pg.Oid,
 };
 
-fn cell(frame: SPIFrame, row: usize, col: c_int) !Cell {
+fn cell(comptime T: type, frame: SPIFrame, row: usize, col: c_int) !Cell {
     const table = frame.tuptable orelse return error.SPIInvalidRowIndex;
     if (row >= frame.processed) return error.SPIInvalidRowIndex;
     if (col < 1) return error.SPINoAttribute;
@@ -625,6 +633,7 @@ fn cell(frame: SPIFrame, row: usize, col: c_int) !Cell {
     const oid = try err.wrap(pg.SPI_gettypeid, .{ desc, col });
     try checkStatus(pg.SPI_result);
     if (oid == pg.InvalidOid) return error.SPINoAttribute;
+    if (!try codec.accepts(T, oid)) return error.SqlTypeMismatch;
     var nd: pg.NullableDatum = undefined;
     nd.value = try err.wrap(pg.SPI_getbinval, .{ table.*.vals[row], desc, col, &nd.isnull });
     try checkStatus(pg.SPI_result);
@@ -632,7 +641,7 @@ fn cell(frame: SPIFrame, row: usize, col: c_int) !Cell {
 }
 
 fn convBinValue(comptime T: type, frame: SPIFrame, row: usize, col: c_int) !T {
-    const entry = try cell(frame, row, col);
+    const entry = try cell(T, frame, row, col);
     return codec.decode(T, entry.value, entry.oid, .{ .copy = frame.destination });
 }
 

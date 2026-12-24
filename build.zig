@@ -70,6 +70,8 @@ pub fn build(b: *std.Build) void {
             .files = &[_][]const u8{
                 "./src/pgzx/c/libpqsrv.c",
                 "./src/pgzx/c/tuple.c",
+                "./src/pgzx/c/network.c",
+                "./src/pgzx/c/named.c",
             },
             .flags = &[_][]const u8{
                 "-I", pgbuild.getIncludeDir(),
@@ -112,6 +114,7 @@ pub fn build(b: *std.Build) void {
         const tool_step = b.addRunArtifact(tool);
         break :blk tool_step.addOutputFileArg("nodetags.zig");
     };
+    b.addNamedLazyPath("gen_node_tags", node_tags_src);
 
     // pgzx: main project module.
     // This module re-exports pgzx_pgsys, other generated modules, and utility functions.

@@ -1,3 +1,4 @@
+const std = @import("std");
 const pg = @import("pgzx_pgsys");
 const datum = @import("../datum.zig");
 const err = @import("../err.zig");
@@ -8,6 +9,9 @@ const uuid = @import("uuid.zig");
 const Uuid = uuid.Uuid;
 const values = @import("values.zig");
 const array = @import("array.zig");
+const named = @import("named.zig");
+const composite = @import("composite.zig");
+const custom = @import("custom.zig");
 const validateText = values.validateText;
 
 pub const Oid = struct { value: pg.Oid };
@@ -22,7 +26,12 @@ pub const Kind = enum {
     uuid,
     native_reference,
     temporal,
+    interval,
+    network,
     array,
+    named_enum,
+    named_composite,
+    custom,
     oid,
     name,
     char,
@@ -32,48 +41,139 @@ pub const Kind = enum {
 
 pub const Descriptor = struct {
     name: []const u8,
+    // Builtin metadata only. Named types (including their arrays) must resolve.
     oid: pg.Oid,
     nullable: bool,
     kind: Kind,
+    identity: ?named.Identity = null,
+    element_kind: ?Kind = null,
+    // Carry the codec's validator with its descriptor. Resolution is the single
+    // pre-NULL gate, also for future codecs with structural/layout validation.
+    resolver: ?*const fn () anyerror!pg.Oid = null,
+
+    pub fn resolve(self: Descriptor) !pg.Oid {
+        if (self.resolver) |resolveType| return resolveType();
+        if (self.identity != null or self.oid == pg.InvalidOid) return error.SqlTypeMismatch;
+        return self.oid;
+    }
+
+    pub fn sameType(a: Descriptor, b: Descriptor) bool {
+        if (a.kind != b.kind or a.element_kind != b.element_kind) return false;
+        if (a.identity) |identity| return if (b.identity) |other| identity.sameType(other) else false;
+        return b.identity == null and a.oid == b.oid;
+    }
 };
 
+// Zig type, SQL spelling, scalar OID, kind, array OID, exact catalog names.
+// DDL identity comparison shares this table with the native builtin codecs.
 const mappings = .{
-    .{ bool, "boolean", pg.BOOLOID, Kind.primitive, pg.BOOLARRAYOID },
-    .{ i16, "smallint", pg.INT2OID, Kind.primitive, pg.INT2ARRAYOID },
-    .{ i32, "integer", pg.INT4OID, Kind.primitive, pg.INT4ARRAYOID },
-    .{ i64, "bigint", pg.INT8OID, Kind.primitive, pg.INT8ARRAYOID },
-    .{ f32, "real", pg.FLOAT4OID, Kind.primitive, pg.FLOAT4ARRAYOID },
-    .{ f64, "double precision", pg.FLOAT8OID, Kind.primitive, pg.FLOAT8ARRAYOID },
-    .{ []const u8, "text", pg.TEXTOID, Kind.text, pg.TEXTARRAYOID },
-    .{ Bytea, "bytea", pg.BYTEAOID, Kind.bytea, pg.BYTEAARRAYOID },
-    .{ Uuid, "uuid", pg.UUIDOID, Kind.uuid, pg.UUIDARRAYOID },
-    .{ values.Jsonb, "jsonb", pg.JSONBOID, Kind.native_reference, pg.JSONBARRAYOID },
-    .{ values.Numeric, "numeric", pg.NUMERICOID, Kind.native_reference, pg.NUMERICARRAYOID },
-    .{ values.Date, "date", pg.DATEOID, Kind.temporal, pg.DATEARRAYOID },
-    .{ values.Time, "time without time zone", pg.TIMEOID, Kind.temporal, pg.TIMEARRAYOID },
-    .{ values.Timestamp, "timestamp without time zone", pg.TIMESTAMPOID, Kind.temporal, pg.TIMESTAMPARRAYOID },
-    .{ values.TimestampTz, "timestamp with time zone", pg.TIMESTAMPTZOID, Kind.temporal, pg.TIMESTAMPTZARRAYOID },
-    .{ Oid, "oid", pg.OIDOID, Kind.oid, pg.OIDARRAYOID },
-    .{ Char, "\"char\"", pg.CHAROID, Kind.char, pg.CHARARRAYOID },
-    .{ Name, "name", pg.NAMEOID, Kind.name, pg.NAMEARRAYOID },
-    .{ CString, "cstring", pg.CSTRINGOID, Kind.cstring, pg.InvalidOid },
-    .{ void, "void", pg.VOIDOID, Kind.void_result, pg.InvalidOid },
+    .{ bool, "boolean", pg.BOOLOID, Kind.primitive, pg.BOOLARRAYOID, "bool", "_bool" },
+    .{ i16, "smallint", pg.INT2OID, Kind.primitive, pg.INT2ARRAYOID, "int2", "_int2" },
+    .{ i32, "integer", pg.INT4OID, Kind.primitive, pg.INT4ARRAYOID, "int4", "_int4" },
+    .{ i64, "bigint", pg.INT8OID, Kind.primitive, pg.INT8ARRAYOID, "int8", "_int8" },
+    .{ f32, "real", pg.FLOAT4OID, Kind.primitive, pg.FLOAT4ARRAYOID, "float4", "_float4" },
+    .{ f64, "double precision", pg.FLOAT8OID, Kind.primitive, pg.FLOAT8ARRAYOID, "float8", "_float8" },
+    .{ []const u8, "text", pg.TEXTOID, Kind.text, pg.TEXTARRAYOID, "text", "_text" },
+    .{ Bytea, "bytea", pg.BYTEAOID, Kind.bytea, pg.BYTEAARRAYOID, "bytea", "_bytea" },
+    .{ Uuid, "uuid", pg.UUIDOID, Kind.uuid, pg.UUIDARRAYOID, "uuid", "_uuid" },
+    .{ values.Jsonb, "jsonb", pg.JSONBOID, Kind.native_reference, pg.JSONBARRAYOID, "jsonb", "_jsonb" },
+    .{ values.Numeric, "numeric", pg.NUMERICOID, Kind.native_reference, pg.NUMERICARRAYOID, "numeric", "_numeric" },
+    .{ values.Date, "date", pg.DATEOID, Kind.temporal, pg.DATEARRAYOID, "date", "_date" },
+    .{ values.Time, "time without time zone", pg.TIMEOID, Kind.temporal, pg.TIMEARRAYOID, "time", "_time" },
+    .{ values.Timestamp, "timestamp without time zone", pg.TIMESTAMPOID, Kind.temporal, pg.TIMESTAMPARRAYOID, "timestamp", "_timestamp" },
+    .{ values.TimestampTz, "timestamp with time zone", pg.TIMESTAMPTZOID, Kind.temporal, pg.TIMESTAMPTZARRAYOID, "timestamptz", "_timestamptz" },
+    .{ values.Interval, "interval", pg.INTERVALOID, Kind.interval, pg.INTERVALARRAYOID, "interval", "_interval" },
+    .{ values.Inet, "inet", pg.INETOID, Kind.network, pg.INETARRAYOID, "inet", "_inet" },
+    .{ values.Cidr, "cidr", pg.CIDROID, Kind.network, pg.CIDRARRAYOID, "cidr", "_cidr" },
+    .{ Oid, "oid", pg.OIDOID, Kind.oid, pg.OIDARRAYOID, "oid", "_oid" },
+    .{ Char, "\"char\"", pg.CHAROID, Kind.char, pg.CHARARRAYOID, "char", "_char" },
+    .{ Name, "name", pg.NAMEOID, Kind.name, pg.NAMEARRAYOID, "name", "_name" },
+    .{ CString, "cstring", pg.CSTRINGOID, Kind.cstring, pg.InvalidOid, "cstring", "" },
+    .{ void, "void", pg.VOIDOID, Kind.void_result, pg.InvalidOid, "void", "" },
 };
+
+/// Pure metadata lookup for exact pg_catalog identifiers, not SQL aliases or a
+/// runtime resolver. Named runtime arrays still resolve via named.arrayType.
+pub fn builtinCatalogOid(comptime name: []const u8, comptime is_array: bool) ?pg.Oid {
+    inline for (mappings) |m| {
+        if (std.mem.eql(u8, name, m[5])) return if (is_array)
+            (if (m[4] != pg.InvalidOid) m[4] else null)
+        else
+            m[2];
+        if (!is_array and m[4] != pg.InvalidOid and std.mem.eql(u8, name, m[6])) return m[4];
+    }
+    return null;
+}
 
 pub fn describe(comptime T: type) ?Descriptor {
+    @setEvalBranchQuota(10000);
     const optional = @typeInfo(T) == .optional;
     const Base = if (optional) @typeInfo(T).optional.child else T;
     if (optional and Base == void) return null;
-    const candidate = @typeInfo(Base) == .@"struct" and @hasDecl(Base, "Element") and @TypeOf(Base.Element) == type;
     inline for (mappings) |m| {
         if (Base == m[0]) return .{ .name = m[1], .oid = m[2], .nullable = optional, .kind = m[3] };
-        if (comptime candidate) {
-            // Element only narrows lookup: exact type identity rejects impostors.
-            if (m[4] != pg.InvalidOid and Base.Element == m[0] and Base == array.Array(m[0]))
-                return .{ .name = m[1] ++ "[]", .oid = m[4], .nullable = optional, .kind = .array };
+    }
+    if (@typeInfo(Base) != .@"struct") return null;
+    if (@hasDecl(Base, "identity") and @hasDecl(Base, "EnumType") and @TypeOf(Base.EnumType) == type) {
+        if (Base == named.Enum(Base.identity, Base.EnumType)) return .{
+            .name = Base.identity.name,
+            .oid = pg.InvalidOid,
+            .nullable = optional,
+            .kind = .named_enum,
+            .identity = Base.identity,
+            .resolver = &Base.resolveType,
+        };
+    }
+    if (@hasDecl(Base, "identity") and @hasDecl(Base, "RowType") and @TypeOf(Base.RowType) == type) {
+        if (Base == composite.Composite(Base.identity, Base.RowType)) return .{
+            .name = Base.identity.name,
+            .oid = pg.InvalidOid,
+            .nullable = optional,
+            .kind = .named_composite,
+            .identity = Base.identity,
+            .resolver = &Base.resolveType,
+        };
+    }
+    if (@hasDecl(Base, "identity") and @hasDecl(Base, "CodecType") and @TypeOf(Base.CodecType) == type) {
+        if (Base == custom.Custom(Base.identity, Base.CodecType)) return .{
+            .name = Base.identity.name,
+            .oid = pg.InvalidOid,
+            .nullable = optional,
+            .kind = .custom,
+            .identity = Base.identity,
+            .resolver = &Base.resolveType,
+        };
+    }
+    if (@hasDecl(Base, "Element") and @TypeOf(Base.Element) == type) {
+        const element = comptime describe(Base.Element) orelse return null;
+        if (element.kind == .array or element.kind == .void_result or element.kind == .cstring or element.nullable) return null;
+        // Element only narrows lookup: exact type identity rejects impostors.
+        if (Base != array.Array(Base.Element)) return null;
+        var oid: pg.Oid = pg.InvalidOid;
+        inline for (mappings) |m| {
+            if (Base.Element == m[0]) oid = m[4];
         }
+        const Resolver = struct {
+            fn resolveType() !pg.Oid {
+                // Resolve/validate the element even for a NULL or empty array.
+                return named.arrayType(try resolve(Base.Element));
+            }
+        };
+        return .{
+            .name = element.name ++ "[]",
+            .oid = oid,
+            .nullable = optional,
+            .kind = .array,
+            .identity = element.identity,
+            .element_kind = element.kind,
+            .resolver = &Resolver.resolveType,
+        };
     }
     return null;
+}
+
+pub fn resolve(comptime T: type) !pg.Oid {
+    return (comptime describe(T) orelse @compileError("unsupported SQL scalar type: " ++ @typeName(T))).resolve();
 }
 
 pub const Storage = union(enum) {
@@ -84,8 +184,7 @@ pub const Storage = union(enum) {
 };
 
 pub fn accepts(comptime T: type, actual: pg.Oid) !bool {
-    const expected = (comptime describe(T) orelse
-        @compileError("unsupported SQL scalar type: " ++ @typeName(T))).oid;
+    const expected = try resolve(T);
     if (actual == pg.InvalidOid) return false;
     if (actual == expected) return true;
     return (try err.wrap(pg.getBaseType, .{actual})) == expected;
@@ -137,8 +236,11 @@ fn decodeValue(comptime Base: type, value: pg.Datum, storage: Storage) !Base {
             const flat = try err.wrap(pg.pg_detoast_datum, .{@constCast(reference.ptr)});
             break :blk .{ .ptr = @ptrCast(flat), .origin = if (storage == .borrowed) .borrowed else .argument };
         },
+        .named_enum => try named.read(Base, value),
+        .named_composite => try composite.read(Base, value, storage),
+        .custom => try custom.read(Base, value, storage),
         .array => try array.read(Base.Element, value, storage),
-        .temporal => try Base.fromDatum(value),
+        .temporal, .interval, .network => try Base.fromDatum(value),
         .uuid => try uuid.read(value),
         .name => blk: {
             if (value == 0) return error.SqlTypeMismatch;
@@ -162,7 +264,7 @@ fn decodeValue(comptime Base: type, value: pg.Datum, storage: Storage) !Base {
 pub fn encode(comptime T: type, value: T, declared: pg.Oid, destination: pg.MemoryContext) !pg.NullableDatum {
     const d = comptime describe(T) orelse @compileError("unsupported SQL scalar type: " ++ @typeName(T));
     // Results cannot bypass a domain's constraints, even for NULL.
-    if (declared != d.oid) return error.SqlTypeMismatch;
+    if (declared != try resolve(T)) return error.SqlTypeMismatch;
     if (comptime @typeInfo(T) == .optional) {
         return encode(@typeInfo(T).optional.child, value orelse return .{ .value = 0, .isnull = true }, declared, destination);
     } else {
@@ -197,8 +299,11 @@ pub fn encode(comptime T: type, value: T, declared: pg.Oid, destination: pg.Memo
                 };
                 break :blk @intFromPtr(base);
             },
+            .named_enum => try named.write(value, declared),
+            .named_composite => try composite.write(T, value, destination),
+            .custom => try custom.write(T, value, destination),
             .array => try array.write(T.Element, value, destination),
-            .temporal => try value.toDatum(),
+            .temporal, .interval, .network => try value.toDatum(),
             .uuid => try uuid.write(value, destination),
             .name => blk: {
                 try validateText(value.value);
@@ -211,6 +316,63 @@ pub fn encode(comptime T: type, value: T, declared: pg.Oid, destination: pg.Memo
             },
         };
         return .{ .value = encoded, .isnull = false };
+    }
+}
+
+/// Deep ownership promotion while the source is live. Unlike encode, this may
+/// read borrowed values; callers must copy before their row is advanced.
+pub fn copyValue(comptime T: type, value: T, destination: pg.MemoryContext) !T {
+    if (comptime @typeInfo(T) == .optional)
+        return if (value) |v| try copyValue(@typeInfo(T).optional.child, v, destination) else null;
+    var bound = mem.MemoryContextAllocator.init(destination, .{});
+    return switch (comptime describe(T).?.kind) {
+        .text => try bound.allocator().dupe(u8, value),
+        .name => .{ .value = try bound.allocator().dupe(u8, value.value) },
+        .cstring => .{ .value = try bound.allocator().dupeSentinel(u8, value.value, 0) },
+        .bytea => .{ .ptr = try varlena.make(destination, value.bytes()), .origin = .{ .context = destination } },
+        .native_reference, .array, .named_composite, .custom => blk: {
+            const old = pg.MemoryContextSwitchTo(destination);
+            defer _ = pg.MemoryContextSwitchTo(old);
+            break :blk try value.copy();
+        },
+        .primitive, .uuid, .temporal, .interval, .network, .oid, .char, .named_enum => value,
+        .void_result => @compileError("void cannot be copied as a SQL value"),
+    };
+}
+
+/// Roll back a completed decode/copy child, never a caller's init/argument
+/// value. Only copied references and library-allocated array/custom backing are
+/// owned here; opaque allocations made by custom hooks remain context-owned.
+/// No hooks or fallible backend calls may replace the error being unwound.
+pub fn releaseValue(comptime T: type, value: T, storage: Storage) void {
+    if (comptime @typeInfo(T) == .optional) {
+        if (value) |v| releaseValue(@typeInfo(T).optional.child, v, storage);
+        return;
+    }
+    const allocator = mem.PGCurrentContextAllocator;
+    switch (comptime describe(T).?.kind) {
+        .text => if (storage == .copy) {
+            allocator.free(value);
+        },
+        .name, .cstring => if (storage == .copy) {
+            allocator.free(value.value);
+        },
+        .bytea, .native_reference => if (storage == .copy) {
+            pg.pfree(@constCast(value.ptr));
+        },
+        .custom => allocator.free(value.backing),
+        .array => {
+            for (value.elements) |element| releaseValue(?T.Element, element, storage);
+            allocator.free(value.elements);
+            allocator.free(value.dimensions);
+            allocator.free(value.lower_bounds);
+        },
+        .named_composite => {
+            const info = @typeInfo(T.RowType).@"struct";
+            inline for (info.field_names, info.field_types) |name, F|
+                releaseValue(F, @field(value.value, name), storage);
+        },
+        else => {},
     }
 }
 

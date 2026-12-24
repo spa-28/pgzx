@@ -35,7 +35,7 @@ The following sample extensions (ordered from simple to complex) show how to use
 ## Docs
 
 
-The [checked-in API reference](docs/) was generated with Zig 0.17.1 and PostgreSQL 19 headers. The [Xata upstream site](https://xataio.github.io/pgzx/) is maintained separately.
+The [checked-in API reference](docs/) was generated with Zig 0.17.1 and PostgreSQL 19 headers. It is a PG19 reference snapshot, while the default Nix development shell is PG18. Native bindings follow the selected server headers, so declarations can differ by PostgreSQL major version. The [Xata upstream site](https://xataio.github.io/pgzx/) is maintained separately.
 
 To browse the current source, run `zig build serve_docs` in the development shell and open [the local API reference](http://127.0.0.1:8080/#docs). Use the `pg19` shell for PostgreSQL 19 bindings. `zig build docs` writes to `zig-out/share/pgzx/docs` without changing the checked-in snapshot.
 
@@ -165,13 +165,13 @@ fn myFunction(value: ?i32) ?i32 {
 }
 ```
 
-The typed path maps PostgreSQL `integer` (`int4`) to `i32`, `text` to `[]const u8`, `bytea` to `pgzx.sql.Bytea`, and `uuid` to `pgzx.sql.Uuid`. Use the explicit `sql.Oid`, `sql.Char`, `sql.Name`, and `sql.CString` wrappers for the other named types, not unsigned integers, raw `pg.Datum`, or sentinel-slice aliases. `?T` represents SQL NULL; a non-optional argument rejects NULL.
+The scalar mappings include PostgreSQL `integer` (`int4`) to `i32`, `text` to `[]const u8`, `bytea` to `sql.Bytea`, and `uuid` to `sql.Uuid`. The other public wrappers are `sql.Oid`, `sql.Char`, `sql.Name`, `sql.CString`, `sql.Array(T)`, `sql.Jsonb`, `sql.Numeric`, `sql.Date`, `sql.Time`, `sql.Timestamp`, `sql.TimestampTz`, `sql.Interval`, `sql.Inet`, `sql.Cidr`, and the `sql.Address` network helper. Do not substitute unsigned integers, raw `pg.Datum`, or sentinel-slice aliases for the named wrappers.
 
-To migrate a legacy registration, replace its `PG_FUNCTION_V1` call with `sql.function` and use the explicit supported types in its callback. Keep handwritten `CREATE FUNCTION` declarations aligned with those types; optional arguments require `CALLED ON NULL INPUT`, not `STRICT`. `sql.signature` provides metadata only: pgzx does not generate DDL or change installed SQL signatures, privileges, or defaults. Leave low-level ABI callbacks on the raw path.
+`?T` represents SQL NULL, but it does not bypass type checking: pgzx resolves the expected OID before inspecting NULL or data. It accepts a domain only when its base type is exactly `T`; a mismatched typed NULL is rejected, and a NULL for non-optional `T` returns `error.UnexpectedNullValue`. To migrate a legacy registration, replace its `PG_FUNCTION_V1` call with `sql.function` and keep its handwritten `CREATE FUNCTION` declaration aligned with the callback. Optional arguments require `CALLED ON NULL INPUT`, not `STRICT`. `sql.signature` remains metadata only; leave low-level ABI callbacks on the raw path.
 
 #### Native values and arrays
 
-Use `const sql = pgzx.sql;` in the following examples. `sql.Jsonb` and `sql.Numeric` retain PostgreSQL values, not JSON strings or Zig floats. All six types below support `try T.parse(bytes)` and `try value.toText()` using PostgreSQL input/output rules. Text output follows the server's settings, including `DateStyle` and `TimeZone`.
+Use `const sql = pgzx.sql;` in the following examples. `sql.Jsonb` and `sql.Numeric` retain PostgreSQL values, not JSON strings or Zig floats. These native values support `try T.parse(bytes)` and `try value.toText()` using PostgreSQL input/output rules. Text output follows server `DateStyle`, `TimeZone`, and `IntervalStyle` settings where applicable.
 
 | Zig | SQL | Representation |
 | --- | --- | --- |
@@ -181,6 +181,11 @@ Use `const sql = pgzx.sql;` in the following examples. `sql.Jsonb` and `sql.Nume
 | `sql.Time` | `time` | Microseconds since midnight |
 | `sql.Timestamp` | `timestamp` | Microseconds since 2000-01-01 without time zone |
 | `sql.TimestampTz` | `timestamptz` | Microseconds since 2000-01-01 UTC |
+| `sql.Interval` | `interval` | Separate `months: i32`, `days: i32`, and `microseconds: i64`; no normalization |
+| `sql.Inet` | `inet` | `address: sql.Address` and `prefix: u8` |
+| `sql.Cidr` | `cidr` | `address: sql.Address` and `prefix: u8` |
+
+`sql.Address` is either `.v4: [4]u8` or `.v6: [16]u8`. Prefixes are `0..32` for IPv4 and `0..128` for IPv6. `Inet` preserves host bits; `Cidr` rejects host bits after its prefix. On PostgreSQL 17 and later, `Interval.parse`/`toText` also round-trip `-infinity` and `infinity`.
 
 `sql.Array(T)` is **one SQL column**. Pass a non-optional element type, not a nested array type. For example, this represents the PostgreSQL `integer[]` value `[0:1][-2:-1]={{1,NULL},{3,4}}`:
 
@@ -189,6 +194,58 @@ const grid = try sql.Array(i32).init(&.{ 2, 2 }, &.{ 0, -2 }, &.{ 1, null, 3, 4 
 ```
 
 `dimensions` and `lower_bounds` describe the shape. `elements` is a flat, row-major slice of `?T` values. Zero dimensions with no elements represents an empty array; use `?sql.Array(i32)` for a nullable array. Keep the slices passed to `init` alive while using the array. To return an array built from local buffers, call `try grid.copy()` before leaving their scope. The copy belongs to the current PostgreSQL memory context, which must outlive the caller's use of the copy. The same context rule applies to `Jsonb.copy()` and `Numeric.copy()`.
+
+#### Named values, composites, and custom codecs
+
+`sql.Identity` requires exactly one qualifier: `.schema` resolves that exact schema, while `.extension` resolves the extension's current schema and verifies its object membership. Neither uses `search_path`, and an extension-qualified type keeps resolving after `ALTER EXTENSION ... SET SCHEMA`. Identifiers are nonempty, NUL-free, and shorter than `NAMEDATALEN`. Named wrappers retain no static catalog OID: every use resolves and validates the current identity. A dropped/recreated type or changed extension membership makes an existing prepared plan fail with `error.SqlTypeMismatch`; close and prepare it again.
+
+```zig
+const pgzx = @import("pgzx");
+const sql = pgzx.sql;
+const ddl = sql.ddl;
+
+const Mood = pgzx.sql.Enum(.{ .extension = "demo", .name = "mood" }, enum { sad, ok });
+fn echoMood(x: Mood) Mood {
+    return x;
+}
+
+pub const items = .{
+    ddl.function("echo_mood", "demo_echo_mood", echoMood, .{}),
+    ddl.define(Mood),
+};
+```
+
+`sql.Enum(identity, E)` requires an exhaustive Zig enum. PostgreSQL labels must match the Zig field names; neither tag values nor declaration order are converted by ordinal. `sql.Composite(identity, Row)` requires a named, non-tuple struct; its field names, order, and SQL type OIDs must match the catalog definition. Both named values, including `sql.Array(Named)`, are validated against their exact catalog identity. A borrowed composite includes row-scoped borrowed fields; call `try value.copy()` while that row is live to retain it.
+
+`sql.Custom(identity, Codec)` wraps an installed base type. Its codec needs `Value`, `storage: sql.StorageLayout`, `encode(value: Value) ![]const u8`, and `decode(bytes: []const u8) !Value`. `parse(text: []const u8) !Value` and `format(value: Value) ![:0]const u8` are additionally required only when `sql.baseType` or `ddl.base` supplies input/output functions for a new base type.
+
+`storage.length` is the payload size excluding a varlena header: it is a fixed length from 1 through 32767 or `null` for variable storage. Variable storage permits only `.int` or `.double` alignment. Any hook-returned storage that a value or output references must be valid in `CurrentMemoryContext`, never a temporary local frame. `Custom.copy()` promotes its payload to that context; do this while a borrowed value is live, since returning a borrowed custom value fails with `error.BorrowedResult`. Use `sql.baseType` with handwritten SQL, or `ddl.base` below for generated input/output declarations.
+
+#### Opt-in generated extension SQL
+
+Handwritten control files, install directories, and SQL remain the default. Keep the normal library/control installation and add generation as a separate step for a declarations module exporting `pub const items`:
+
+```zig
+b.getInstallStep().dependOn(&project.installExtensionDir().step);
+b.getInstallStep().dependOn(&project.installExtensionLib().step);
+const gen = project.installExtensionSql(b.path("src/declarations.zig"));
+b.step("sql", "Generate extension SQL").dependOn(gen);
+```
+
+`zig build -p "$PG_HOME"` installs the library and control files. Run `zig build sql -p "$PG_HOME"` separately to install the generated script. For the [relocatable demo](ci/ddl/build.zig), project version `1.0` produces `demo--1.0.sql`. Its handwritten [demo.control](ci/ddl/extension/demo.control) is:
+
+```ini
+default_version = '1.0'
+relocatable = true
+requires = 'plpgsql'
+module_pathname = '$libdir/demo'
+```
+
+Register the same declarations from the backend root with `comptime { sql.ddl.register(@import("declarations.zig").items); }`. The [external fixture declarations](ci/ddl/src/declarations.zig), [generated-install checks](ci/ddl/check.sql), and [consumer test](ci/test-ddl.sh) are executable examples. Generation refuses a manual source script with its generated filename; at the destination it accepts only identical regular-file bytes and refuses a differing file, directory, or symlink.
+
+Use `ddl.define`, `ddl.base`, `ddl.function`, `ddl.setFunction`, `ddl.aggregate`, `ddl.trigger`, and `ddl.requires` in `items`. `define` and `base` allow `.schema` identities for exact-schema objects or this extension's `.extension` identities for relocatable owned names; a foreign extension-owned definition is rejected. For a foreign type, use `ddl.requires("foreign", "fixed_schema")` and also list `foreign` in the control file's `requires`: rendered names use that fixed schema, never `search_path` or extension substitutions, and its relocation policy remains manual. The declarations module is compiled into a target object with the extension's selected target and optimization metadata; pgzx extracts its SQL bytes and rejects metadata disagreement before installation. It does not execute callbacks or import the backend root to generate SQL.
+
+Generation deliberately leaves policy handwritten: keep the control file, grants, postscript, and trigger targets in your extension source. Require `plpgsql` in the control file when generating extension-local types or aggregates. A `DO` block rejects local type names that collide with `pg_catalog`. Generated aggregates qualify both support functions with the actual installation schema, even when a built-in has the same signature. Generation rejects duplicate callback symbols and SQL overloads. A named reference, including an array element, must match the declared type's category and SQL representation: enum labels, ordered composite field names and types, or base storage length and alignment. The Zig types need not be identical. `STRICT` aggregate steps require either an explicit `initial` value or a first input with the state type; optional inputs cannot be `STRICT`. `ddl.base` generates `STRICT` input and output functions, but does not infer volatility: PostgreSQL may warn about the omitted volatility, and callers must not treat those functions as immutable.
 
 #### Sets, aggregates and triggers
 
@@ -381,15 +438,19 @@ To reserve space for a default-layout shared table on PostgreSQL 15–19, use `p
     * [x] Doubly linked list
     * [x] Hash tables
 * [Typed SQL API](#function-manager)
-  * [x] Shared `sql.describe` and `sql.signature` metadata, checked `sql.function` exports and SQL NULL via `?T`
-  * [x] Scalar `boolean`, signed integers, floats, `text`, `oid`, `name`, `"char"`, `cstring`, `bytea` and `uuid`
-  * [x] [SPI sessions](#spi-queries-and-ownership), caller-owned results, row-scoped borrowed reads and mixed scalar rows
+  * [x] Shared `sql.describe` and `sql.signature` metadata, checked `sql.function` exports, typed NULL/domain guards and SQL NULL via `?T`
+  * [x] Scalar `boolean`, signed integers, floats, `text`, `oid`, `name`, `"char"`, `cstring`, `bytea`, `uuid`, JSONB/numeric, temporal, interval and network values
+  * [x] [Named enums, composites and custom base codecs](#named-values-composites-and-custom-codecs), including exact catalog identity and ownership checks
+  * [x] [Multidimensional arrays](#native-values-and-arrays) with lower bounds and nullable elements
+  * [x] [Opt-in target-object generated extension SQL](#opt-in-generated-extension-sql), catalog-collision guards and an external consumer fixture
+  * [x] [Materialized set-returning functions, ordinary aggregates and row/statement triggers](#sets-aggregates-and-triggers)
+  * [x] [SPI sessions](#spi-queries-and-ownership), caller-owned results, row-scoped borrowed reads, mixed scalar rows and session-scoped prepared queries/cursors
   * [x] Preserve PostgreSQL errors and SQLSTATE across Zig cleanup
   * [x] Compile a standalone extension and reject unsupported signatures in CI
-  * [x] [Multidimensional arrays](#native-values-and-arrays) with lower bounds and nullable elements
-  * [x] Native JSONB, exact numeric and date/time types
-  * [x] [Session-scoped prepared SPI queries and cursors](#prepared-statements-and-cursors)
-  * [x] [Materialized set-returning functions, ordinary aggregates and row/statement triggers](#sets-aggregates-and-triggers)
+* Future server callback work
+  * [ ] ValuePerCall SRFs, parallel and moving aggregates, event triggers and transition tables
+* Future SPI work
+  * [ ] Saved plans plus bidirectional and holdable cursors
 * Development environment
   * [x] Repeat the [PostgreSQL source build](#postgres-debug-build) from a pinned release tag (`REL_18_4`) and run a test extension on both installations.
   * [x] Compile example extensions against PostgreSQL server headers

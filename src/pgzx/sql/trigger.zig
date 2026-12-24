@@ -84,7 +84,8 @@ pub const Trigger = struct {
     }
 };
 
-fn validate(comptime callback: anytype) void {
+/// Validate metadata only; does not instantiate the callback or native wrapper.
+pub fn validate(comptime callback: anytype) void {
     const info = switch (@typeInfo(@TypeOf(callback))) {
         .@"fn" => |f| f,
         else => @compileError("pgzx.sql: trigger requires a function callback"),

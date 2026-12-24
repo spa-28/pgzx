@@ -110,6 +110,13 @@ test -s stage/lib/probe.so
 test -s stage/lib/other.so
 cmp extension/probe.control stage/share/extension/probe.control
 cmp extension/probe--1.0.sql stage/share/extension/probe--1.0.sql
+# Legacy/manual installs must not gain the opt-in generator or rewrite their SQL.
+if zig build sql -p "$work/stage" >unrequested-sql.log 2>&1; then
+	printf 'Legacy install unexpectedly exposed a SQL generation step\n' >&2
+	exit 1
+fi
+grep -qF 'no such step: sql' unrequested-sql.log
+cmp extension/probe--1.0.sql stage/share/extension/probe--1.0.sql
 # Relative regression paths belong to the build root, not the invocation directory.
 mkdir -p child fixtures/{sql,expected} reports pgxs/src/test/regress
 printf 'SELECT 1;\n' >fixtures/sql/probe.sql

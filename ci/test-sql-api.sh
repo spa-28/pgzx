@@ -236,4 +236,114 @@ fn probe(_: i32) i32 { return 1; }
 fn trigger(_: *z.sql.Trigger, _: i32) z.sql.TriggerAction { return .proceed; }
 comptime { z.sql.trigger("trigger", trigger); }
 ' 'pgzx.sql: trigger callback requires exactly one *sql.Trigger parameter' "$@"
+# Durable SQL-3 named/native and DDL guards; keep the SQL-1/2 probes above intact.
+reject '
+const Bad = z.sql.Enum(.{ .name="mood" }, enum {ok});
+fn probe(_: Bad) i32 { return 1; }
+' 'identity requires exactly one schema or extension qualifier' "$@"
+reject '
+const Bad = z.sql.Enum(.{ .schema="a", .name="mood" }, enum {@"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"});
+fn probe(_: Bad) i32 { return 1; }
+' 'identifier must be nonempty' "$@"
+reject '
+const Bad = z.sql.Composite(.{ .schema="a", .name="row" }, struct { bad:u32 });
+fn probe(_: Bad) i32 { return 1; }
+' 'unsupported sql.Composite field: bad' "$@"
+reject '
+const A = z.sql.Enum(.{ .schema="a", .name="mood" }, enum {ok});
+const B = z.sql.Enum(.{ .schema="b", .name="mood" }, enum {ok});
+fn probe(_: i32) i32 { return 1; }
+fn step(s:A, _:i32) A {return s;}
+fn final(s:B) B {return s;}
+comptime {z.sql.aggregate("s",step,"f",final);}
+' 'aggregate transition and final state types must match' "$@"
+
+ddl_prefix='
+const d = z.sql.ddl;
+fn probe(x:i32) i32 {return x;}
+fn other(x:i32) i64 {return x;}
+fn step(s:i64, x:i32) i64 {return s+x;}
+fn final(s:i64) i64 {return s;}
+fn empty(s:i64) i64 {return s;}
+const E = z.sql.Enum(.{.extension="demo",.name="mood"},enum {ok});
+const C = struct {pub const Value=i32; pub const storage:z.sql.StorageLayout=.{.length=4,.alignment=.int};};
+const Alias = z.sql.Custom(.{.schema="pg_catalog",.name="int4"},C);
+const AliasArray = z.sql.Custom(.{.schema="pg_catalog",.name="_int4"},C);
+fn alias(x:Alias) Alias {return x;}
+fn namedArray(x:z.sql.Array(Alias)) z.sql.Array(Alias) {return x;}
+fn exactArray(x:AliasArray) AliasArray {return x;}
+const Foreign=z.sql.Enum(.{.extension="other",.name="mood"},enum {ok});
+const Qualified=z.sql.Enum(.{.schema="dep",.name="mood"},enum {ok});
+const R=z.sql.Composite(E.identity,struct {n:i32});
+const B=z.sql.Custom(E.identity,C);
+const Nested=z.sql.Composite(.{.extension="demo",.name="nested"},struct {moods:z.sql.Array(R)});
+const Fixed=z.sql.Composite(Qualified.identity,struct {n:i32});
+const Box=z.sql.Composite(.{.extension="demo",.name="box"},struct {v:Qualified});
+fn wrongBox(_:z.sql.Composite(Box.identity,struct {v:Fixed})) i32 {return 1;}
+const WrongRow=z.sql.Composite(R.identity,struct {n:i64});
+const WrongNested=z.sql.Composite(Nested.identity,struct {moods:z.sql.Array(WrongRow)});
+const WrongStorage=z.sql.Custom(B.identity,struct {pub const Value=i32; pub const storage:z.sql.StorageLayout=.{.length=4,.alignment=.double};});
+fn wrongNested(_:WrongNested) i32 {return 1;}
+fn wrongColumn(_: *z.sql.SetOf(struct {v:z.sql.Array(WrongStorage)})) !void {}
+fn rowArg(_: ?R) i32 {return 1;}
+fn enumResult() ?E {return null;}
+fn rows(_: *z.sql.SetOf(z.sql.Array(R))) !void {}
+fn rowStep(s:?R, _:i32) ?R {return s;}
+fn rowFinal(s:?R) ?R {return s;}
+fn foreign(x:Foreign) Foreign {return x;}
+fn qualified(x:Qualified) Qualified {return x;}
+'
+for entry in \
+	'.{d.function("f","a",probe,.{}),d.function("f","b",other,.{})}|duplicate SQL overload' \
+	'.{d.function("f","a",probe,.{}),d.function("g","a",other,.{})}|duplicate callback symbol' \
+	'.{d.define(E),d.define(E)}|duplicate or conflicting type' \
+	'.{d.define(E),d.function("f","a",rowArg,.{})}|type category mismatch' \
+	'.{d.function("f","a",enumResult,.{}),d.define(R)}|type category mismatch' \
+	'.{d.base(B,"b_in","b_out"),d.function("f","a",enumResult,.{})}|type category mismatch' \
+	'.{d.define(Nested),d.define(E)}|type category mismatch' \
+	'.{d.define(E),d.setFunction("f","a",rows,.{})}|type category mismatch' \
+	'.{d.define(E),d.aggregate("agg","s",rowStep,"f",rowFinal,.{})}|type category mismatch' \
+	'.{d.define(Fixed),d.function("f","a",qualified,.{})}|type category mismatch' \
+	'.{d.define(R),d.define(Nested),d.function("f","a",wrongNested,.{})}|composite layout mismatch' \
+	'.{d.define(Box),d.function("f","a",wrongBox,.{})}|composite layout mismatch' \
+	'.{d.define(z.sql.Composite(R.identity,struct {other:i32})),d.function("f","a",rowArg,.{})}|composite layout mismatch' \
+	'.{d.define(z.sql.Enum(E.identity,enum {sad})),d.function("f","a",enumResult,.{})}|enum label mismatch' \
+	'.{d.base(B,"b_in","b_out"),d.setFunction("f","a",wrongColumn,.{})}|base storage mismatch' \
+	'.{d.function("f","bad-symbol",probe,.{})}|callback symbol must be a C identifier' \
+	'.{d.function("f","a",probe,.{}),d.function("f","b",alias,.{})}|duplicate SQL overload' \
+	'.{d.function("f","a",namedArray,.{}),d.function("f","b",exactArray,.{})}|duplicate SQL overload' \
+	'.{d.aggregate("sum","s",empty,"f",final,.{.step=.{.strict=true}})}|STRICT aggregate without initial requires a first input matching its state type' \
+	'.{d.aggregate("sum","s",step,"f",final,.{.step=.{.strict=true}})}|STRICT aggregate without initial requires a first input matching its state type' \
+	'.{d.define(z.sql.Enum(.{.extension="demo",.name="label"},enum {@"MODULE_PATHNAME"}))}|unsafe extension substitution' \
+	'.{d.function("f","a",foreign,.{})}|foreign extension requires explicit dependency' \
+	'.{d.requires("other","dep"),d.function("f","a",foreign,.{}),d.function("f","b",qualified,.{})}|duplicate SQL overload'; do
+	reject "$ddl_prefix comptime {_ = d.render(\"demo\",${entry%|*});}" "${entry#*|}" "$@"
+done
+# Distinct scalar/array inputs and explicit foreign/schema references remain valid.
+probe "$ddl_prefix comptime {_ = d.render(\"demo\",.{d.requires(\"other\",\"dep\"),d.function(\"foreign\",\"a\",foreign,.{}),d.function(\"qualified\",\"b\",qualified,.{}),d.function(\"f\",\"c\",probe,.{}),d.function(\"f\",\"e\",namedArray,.{}),d.aggregate(\"sum\",\"s\",step,\"r\",final,.{.initial=\"0\",.step=.{.strict=true}})});}"
+zig build -p "$work/stage" "$@"
+# All four codec hooks are instantiated through native registration, not just reflected.
+for hook in parse format encode decode; do
+	parse='pub fn parse(_:[]const u8) !i32 {return 1;}'
+	format='pub fn format(_:i32) ![:0]const u8 {return "1";}'
+	encode='pub fn encode(_:i32) ![]const u8 {return "1234";}'
+	decode='pub fn decode(_:[]const u8) !i32 {return 1;}'
+	diagnostic="expected type 'u32'"
+	case $hook in
+		parse) parse='pub fn parse(_:u32) !i32 {return 1;}' ;;
+		format)
+			format='pub fn format(_:i32) !i32 {return 1;}'
+			diagnostic="expected type '[:0]const u8'"
+			;;
+		encode)
+			encode='pub fn encode(_:i32) !i32 {return 1;}'
+			diagnostic="type 'i32' does not support field access"
+			;;
+		decode) decode='pub fn decode(_:u32) !i32 {return 1;}' ;;
+	esac
+	reject "const C=struct {pub const Value=i32; pub const storage:z.sql.StorageLayout=.{.length=4,.alignment=.int}; $parse $format $encode $decode};
+const T=z.sql.Custom(.{.schema=\"a\",.name=\"token\"},C);
+fn probe(x:T) T {return x;}
+comptime {z.sql.baseType(T,\"input\",\"output\");}" "$diagnostic" "$@"
+done
 printf 'SQL API compile contract passed\n'

@@ -77,7 +77,7 @@ pub fn invoke(comptime f: anytype, fcinfo: pg.FunctionCallInfo) !pg.NullableDatu
     const destination = pg.CurrentMemoryContext;
     const declared = try validateCall(S, fcinfo, false);
     defer declared.deinit();
-    if (declared.result_oid != S.result.oid) return error.SqlTypeMismatch;
+    if (declared.result_oid != try S.result.resolve()) return error.SqlTypeMismatch;
     const callArgs = try decodeArguments(f, fcinfo, declared.input_oids, {});
     const Return = @typeInfo(@TypeOf(f)).@"fn".return_type.?;
     const Result = if (@typeInfo(Return) == .error_union) @typeInfo(Return).error_union.payload else Return;
@@ -106,7 +106,28 @@ pub fn validateCall(comptime S: type, fcinfo: pg.FunctionCallInfo, returns_set: 
     errdefer if (oids != null) pg.pfree(oids);
     var n: c_int = 0;
     const result_oid = try err.wrap(pg.get_func_signature, .{ info.*.fn_oid, &oids, &n });
-    if (n != S.inputs.len or fcinfo.*.nargs != n) return error.SqlTypeMismatch;
+    if (n != S.inputs.len) return error.SqlTypeMismatch;
+    if (fcinfo.*.nargs != n) {
+        // InputFunctionCall passes (cstring, typioparam, typmod) even when
+        // pg_proc declares just cstring. Only the registered custom type input
+        // may ignore those native extras; ordinary SQL calls stay exact.
+        if (comptime @hasDecl(S, "result") and S.inputs.len == 1) {
+            if (S.result.kind != .custom or S.inputs[0].kind != .cstring or
+                fcinfo.*.nargs != 3 or !info.*.fn_strict)
+                return error.SqlTypeMismatch;
+            var input: pg.Oid = undefined;
+            var parameter: pg.Oid = undefined;
+            try err.wrap(pg.getTypeInputInfo, .{ result_oid, &input, &parameter });
+            if (input != info.*.fn_oid) return error.SqlTypeMismatch;
+        } else return error.SqlTypeMismatch;
+    }
+    // Validate every declared input before fetching any value/NULL flag. Domain
+    // reads are permitted only when their exact base identity matches.
+    inline for (S.inputs, 0..) |d, i| {
+        const expected = try d.resolve();
+        if (oids[i] != expected and try err.wrap(pg.getBaseType, .{oids[i]}) != expected)
+            return error.SqlTypeMismatch;
+    }
     return .{ .result_oid = result_oid, .input_oids = oids };
 }
 
@@ -135,6 +156,8 @@ pub fn raiseSql(e: anyerror) noreturn {
         error.SqlTriggerColumn => report(pg.ERRCODE_UNDEFINED_COLUMN, e),
         error.UnexpectedNullValue => report(pg.ERRCODE_NULL_VALUE_NOT_ALLOWED, e),
         error.InvalidSqlText => report(pg.ERRCODE_CHARACTER_NOT_IN_REPERTOIRE, e),
+        error.UnknownEnumLabel, error.InvalidCustomText => report(pg.ERRCODE_INVALID_TEXT_REPRESENTATION, e),
+        error.InvalidCustomLength => report(pg.ERRCODE_INVALID_BINARY_REPRESENTATION, e),
         error.SqlValueTooLarge => report(pg.ERRCODE_PROGRAM_LIMIT_EXCEEDED, e),
         error.BorrowedResult => report(pg.ERRCODE_INVALID_PARAMETER_VALUE, e),
         else => elog.throwAsPostgresError(@src(), e),

@@ -1,5 +1,13 @@
 const codec = @import("sql/codec.zig");
 
+pub const ddl = @import("sql/ddl.zig");
+
+pub const Identity = @import("sql/named.zig").Identity;
+pub const Enum = @import("sql/named.zig").Enum;
+pub const Composite = @import("sql/composite.zig").Composite;
+pub const Custom = @import("sql/custom.zig").Custom;
+pub const StorageLayout = @import("sql/custom.zig").StorageLayout;
+pub const baseType = @import("sql/custom.zig").baseType;
 pub const Oid = codec.Oid;
 pub const Char = codec.Char;
 pub const Name = codec.Name;
@@ -13,6 +21,10 @@ pub const Date = @import("sql/values.zig").Date;
 pub const Time = @import("sql/values.zig").Time;
 pub const Timestamp = @import("sql/values.zig").Timestamp;
 pub const TimestampTz = @import("sql/values.zig").TimestampTz;
+pub const Interval = @import("sql/values.zig").Interval;
+pub const Address = @import("sql/values.zig").Address;
+pub const Inet = @import("sql/values.zig").Inet;
+pub const Cidr = @import("sql/values.zig").Cidr;
 pub const Kind = codec.Kind;
 pub const Descriptor = codec.Descriptor;
 pub const describe = codec.describe;

@@ -3,7 +3,6 @@ const pg = @import("pgzx_pgsys");
 const codec = @import("codec.zig");
 const err = @import("../err.zig");
 const mem = @import("../mem.zig");
-const varlena = @import("varlena.zig");
 const varatt = @import("../varatt.zig");
 const Origin = @import("bytea.zig").Bytea.Origin;
 
@@ -49,8 +48,13 @@ pub fn Array(comptime T: type) type {
             const elements = try allocator.alloc(?T, checked.elements.len);
             errdefer allocator.free(elements);
             const destination = pg.CurrentMemoryContext;
+            var initialized: usize = 0;
+            errdefer for (elements[0..initialized]) |element| {
+                codec.releaseValue(?T, element, .{ .copy = destination });
+            };
             for (checked.elements, elements) |value, *out| {
-                out.* = if (value) |v| try copyElement(T, v, destination) else null;
+                out.* = try codec.copyValue(?T, value, destination);
+                initialized += 1;
             }
             var bound = mem.MemoryContextAllocator.init(destination, .{});
             const dimensions = try bound.allocator().dupe(i32, checked.dimensions);
@@ -85,22 +89,6 @@ fn shapeCount(dimensions: []const i32, lower_bounds: []const i32) !usize {
     return count;
 }
 
-fn copyElement(comptime T: type, value: T, destination: pg.MemoryContext) !T {
-    var bound = mem.MemoryContextAllocator.init(destination, .{});
-    return switch (comptime codec.describe(T).?.kind) {
-        .text => try bound.allocator().dupe(u8, value),
-        .name => .{ .value = try bound.allocator().dupe(u8, value.value) },
-        .bytea => .{ .ptr = try varlena.make(destination, value.bytes()), .origin = .{ .context = destination } },
-        .native_reference => blk: {
-            const old = pg.MemoryContextSwitchTo(destination);
-            defer _ = pg.MemoryContextSwitchTo(old);
-            break :blk try value.copy();
-        },
-        .primitive, .uuid, .temporal, .oid, .char => value,
-        else => unreachable,
-    };
-}
-
 pub fn read(comptime T: type, value: pg.Datum, storage: codec.Storage) !Array(T) {
     if (value == 0) return error.SqlTypeMismatch;
     if (storage == .copy) {
@@ -120,7 +108,7 @@ fn readFlat(comptime T: type, value: pg.Datum, storage: codec.Storage) !Array(T)
     const flat = try err.wrap(pg.pg_detoast_datum, .{@as([*c]pg.struct_varlena, @ptrFromInt(value))});
     if (flat == null or varatt.VARSIZE_ANY(flat) < @sizeOf(pg.ArrayType)) return error.InvalidArrayShape;
     const native: *pg.ArrayType = @ptrCast(@alignCast(flat));
-    const oid = comptime codec.describe(T).?.oid;
+    const oid = try codec.resolve(T);
     if (pg.ARR_ELEMTYPE(native) != oid) return error.SqlTypeMismatch;
     const ndims = pg.ARR_NDIM(native);
     if (ndims < 0 or ndims > pg.MAXDIM) return error.InvalidArrayShape;
@@ -146,8 +134,14 @@ fn readFlat(comptime T: type, value: pg.Datum, storage: codec.Storage) !Array(T)
     var bound = mem.MemoryContextAllocator.init(destination, .{});
     const elements = try bound.allocator().alloc(?T, count);
     errdefer bound.allocator().free(elements);
-    for (elements, 0..) |*element, i|
+    var initialized: usize = 0;
+    errdefer for (elements[0..initialized]) |element| {
+        codec.releaseValue(?T, element, storage);
+    };
+    for (elements, 0..) |*element, i| {
         element.* = try codec.decode(?T, .{ .value = datums[i], .isnull = nulls[i] }, oid, storage);
+        initialized += 1;
+    }
     const dims = try bound.allocator().dupe(i32, if (count == 0) &.{} else dimensions);
     errdefer bound.allocator().free(dims);
     return .{
@@ -167,7 +161,7 @@ pub fn write(comptime T: type, value: Array(T), destination: pg.MemoryContext) !
     // reference lifetimes are separately enforced by the shared scalar codec.
     if (value.origin == .borrowed) return error.BorrowedResult;
     const checked = try Array(T).init(value.dimensions, value.lower_bounds, value.elements);
-    const oid = comptime codec.describe(T).?.oid;
+    const oid = try codec.resolve(T);
     if (checked.elements.len == 0) return @intFromPtr(try err.wrap(pg.construct_empty_array, .{oid}));
     const layout = try Layout.get(oid);
     var scratch = try mem.createTempAllocSet("pgzx array write", .{ .parent = destination });

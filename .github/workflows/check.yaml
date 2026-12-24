@@ -55,5 +55,9 @@ jobs:
         run: |
           nix develop ".#pg${{ matrix.postgres }}" --command -- \
             env PGZX_POSTGRES_VERSION="${{ matrix.postgres }}" bash ci/test-sql-api.sh
+      - name: Verify generated extension installation on a fresh cluster
+        run: |
+          nix develop ".#pg${{ matrix.postgres }}" --command -- \
+            env PGZX_POSTGRES_VERSION="${{ matrix.postgres }}" bash ci/test-ddl.sh
       - name: Build and run tests
         run: nix develop ".#pg${{ matrix.postgres }}" --command -- ./ci/run.sh

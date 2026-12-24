@@ -196,6 +196,7 @@
 #include "utils/timestamp.h"
 #include "utils/wait_event.h"
 #include "utils/jsonb.h"
+#include "utils/inet.h"
 #include "utils/syscache.h"
 #include "utils/lsyscache.h"
 #include "utils/varlena.h"
@@ -238,10 +239,34 @@ extern void InitMaterializedSRF(FunctionCallInfo fcinfo, uint32 flags);
  * a dropped attribute is present but returns InvalidOid. No allocation/errors. */
 extern bool pgzx_tuple_attribute(TupleDesc desc, int attnum,
                                  Oid *type_oid, int32 *typmod);
+/* Native composite descriptor validation and record deformation/formation.
+ * Lookup references are released on every success and ERROR path. */
+extern bool pgzx_composite_validate(Oid oid, int count, const char *const *names,
+                                    const Oid *oids);
+extern bool pgzx_composite_deform(Datum value, Oid oid, int count, Datum *values,
+                                  bool *nulls);
+extern Datum pgzx_composite_form(Oid oid, int count, const Datum *values,
+                                 const bool *nulls);
 /* Native attgenerated marker of a validated, live attribute. */
 extern char pgzx_tuple_generation(TupleDesc desc, int attnum);
 extern Datum pgzx_tuple_getattr(HeapTuple tuple, TupleDesc desc, int attnum,
                                 bool *isnull);
+
+/* Read and build the variable-length inet/cidr representation without
+ * exporting the version-specific macro expansion to Zig. */
+extern bool pgzx_network_decode(const void *source, unsigned char *family,
+                                unsigned char *bits, unsigned char address[16]);
+extern void *pgzx_network_encode(unsigned char family, unsigned char bits,
+                                 const unsigned char address[16]);
+
+/* Exact, qualified catalog identity and native enum I/O. InvalidOid means
+ * absent, undefined, wrong category/layout, or wrong extension membership. */
+extern Oid pgzx_named_type(const char *schema, const char *extension,
+                           const char *name, char category);
+extern Oid pgzx_named_array_type(Oid element);
+extern bool pgzx_custom_storage(Oid oid, int16 length, char alignment);
+extern char *pgzx_enum_label(Datum value);
+extern Datum pgzx_enum_value(Oid oid, const char *label);
 
 /* Typed wrappers avoid signed/size_t arithmetic in translated array macros. */
 static inline int *pgzx_array_lower_bounds(ArrayType *array)
