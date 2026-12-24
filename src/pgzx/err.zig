@@ -4,6 +4,17 @@ const pg = @import("pgzx_pgsys");
 
 const mem = @import("mem.zig");
 
+var error_generation: u64 = 0;
+
+/// Capture before backend work to detect an intervening PostgreSQL error,
+/// including one from another pgzx API. Successful protected commands restore
+/// their entry checkpoint after native recovery; ordinary calls/cleanup do not.
+/// This is not a pending-error probe. Never clear or inspect PostgreSQL's error
+/// stack just to decide whether cleanup is safe.
+pub fn errorGeneration() u64 {
+    return error_generation;
+}
+
 pub const PGError = error{
     // error from calling a postgres function. The actual error message
     // is stored on the postgres errordata stack.
@@ -159,6 +170,7 @@ pub const Context = struct {
     /// Turn a postgres longjmp based error into a zig error.
     pub fn errorValue(self: *Self) error{PGErrorStack} {
         _ = self;
+        error_generation +%= 1;
         return error.PGErrorStack;
     }
 
@@ -180,6 +192,20 @@ pub inline fn wrap(comptime f: anytype, args: anytype) ElogIndicator!wrap_ret(@T
     } else {
         return errctx.errorValue();
     }
+}
+
+/// Only for commands whose native executor owns internal exception recovery
+/// (e.g. SPI execution of a PL/pgSQL EXCEPTION block). A successful protected
+/// return means errors raised inside that command were handled by PostgreSQL.
+/// Restore the entry checkpoint so all enclosing triggers/SPI frames remain
+/// usable, not just the current frame. Errors predating entry stay visible.
+/// Never use this for ordinary native calls or cleanup after a captured error.
+/// Does not inspect, flush or otherwise modify PostgreSQL's error stack.
+pub inline fn wrapCommand(comptime f: anytype, args: anytype) ElogIndicator!wrap_ret(@TypeOf(f)) {
+    const checkpoint = error_generation;
+    const result = try wrap(f, args);
+    error_generation = checkpoint;
+    return result;
 }
 
 inline fn wrap_ret(comptime f: type) type {

@@ -5,7 +5,6 @@ const pg = pgzx.c;
 
 const elog = @import("elog.zig");
 const err = @import("err.zig");
-const lwlock = @import("lwlock.zig");
 
 pub const BackgroundWorker = pg.BackgroundWorker;
 
@@ -99,13 +98,19 @@ pub fn checkLen(comptime str: []const u8, into: anytype) void {
     }
 }
 
-pub inline fn sigFlagHandler(sig: *pgzx.intr.Signal) fn (c_int) callconv(.c) void {
-    return struct {
-        fn handler(num: c_int) callconv(.c) void {
+/// Return a backend signal handler with the server's SIGNAL_ARGS signature.
+pub inline fn sigFlagHandler(sig: *pgzx.intr.Signal) @TypeOf(pg.StatementCancelHandler) {
+    const Handler = struct {
+        fn setFlag(num: c_int) callconv(.c) void {
             sig.set(1);
             finalizeSignal(num);
         }
-    }.handler;
+
+        fn setFlagWithInfo(num: c_int, _: [*c]const pg.pg_signal_info) callconv(.c) void {
+            setFlag(num);
+        }
+    };
+    return if (comptime pg.PG_VERSION_NUM >= 190000) Handler.setFlagWithInfo else Handler.setFlag;
 }
 
 pub fn finalizeSignal(arg: c_int) void {

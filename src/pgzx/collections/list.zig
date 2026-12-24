@@ -217,6 +217,71 @@ pub fn PointerListOf(comptime T: type) type {
     };
 }
 
+/// A PostgreSQL `T_IntList` of C integers.
+pub const IntList = ScalarList(c_int, pg.T_IntList, pg.lappend_int, pg.list_nth_int);
+
+/// A PostgreSQL `T_OidList` of object identifiers.
+pub const OidList = ScalarList(pg.Oid, pg.T_OidList, pg.lappend_oid, pg.list_nth_oid);
+
+fn ScalarList(comptime T: type, comptime tag: pg.NodeTag, comptime appendFn: anytype, comptime nthFn: anytype) type {
+    return struct {
+        const Self = @This();
+
+        list: ?*pg.List,
+
+        pub fn init() Self {
+            return .{ .list = null };
+        }
+
+        /// Wrap a live PostgreSQL list without copying. NIL is an empty list.
+        pub fn initFrom(list: ?*pg.List) error{WrongListType}!Self {
+            if (list) |l| {
+                if (l.type != tag) return error.WrongListType;
+            }
+            return .{ .list = list };
+        }
+
+        /// Free the underlying list. Do not call this on a borrowed list.
+        pub fn deinit(self: Self) void {
+            pg.list_free(self.list);
+        }
+
+        pub fn rawList(self: Self) ?*pg.List {
+            return self.list;
+        }
+
+        pub fn len(self: Self) usize {
+            return @intCast(pg.list_length(self.list));
+        }
+
+        /// Return null when the index is out of bounds.
+        pub fn at(self: Self, n: usize) ?T {
+            if (n >= self.len()) return null;
+            return nthFn(self.list, @intCast(n));
+        }
+
+        pub fn append(self: *Self, value: T) void {
+            self.list = appendFn(self.list, value);
+        }
+
+        /// Iterate in list order. Keep the underlying list alive and unmodified.
+        pub fn iterator(self: Self) Iterator {
+            return .{ .list = self };
+        }
+
+        pub const Iterator = struct {
+            list: Self,
+            index: usize = 0,
+
+            pub fn next(self: *Iterator) ?T {
+                const value = self.list.at(self.index) orelse return null;
+                self.index += 1;
+                return value;
+            }
+        };
+    };
+}
+
 pub fn listItemsOf(comptime T: type, list: ?*pg.List) []*T {
     return PointerListOf(T).initFrom(list).items();
 }
@@ -269,6 +334,53 @@ fn IteratorOfWith(comptime T: type, comptime fn_init: anytype, comptime fn_next:
 
 pub const TestSuite_PointerList = struct {
     const std = @import("std");
+
+    pub fn testScalarListsCheckRawTags() !void {
+        const pointers = pg.lappend(null, null);
+        defer pg.list_free(pointers);
+        const ints = pg.lappend_int(null, -23);
+        defer pg.list_free(ints);
+        const oids = pg.lappend_oid(null, std.math.maxInt(pg.Oid));
+        defer pg.list_free(oids);
+
+        try std.testing.expectEqual(@as(?c_int, -23), (try IntList.initFrom(ints)).at(0));
+        try std.testing.expectEqual(@as(?pg.Oid, std.math.maxInt(pg.Oid)), (try OidList.initFrom(oids)).at(0));
+        try std.testing.expectError(error.WrongListType, IntList.initFrom(oids));
+        try std.testing.expectError(error.WrongListType, OidList.initFrom(ints));
+
+        inline for (.{ IntList, OidList }) |List| {
+            try std.testing.expectError(error.WrongListType, List.initFrom(pointers));
+            const empty = try List.initFrom(null);
+            try std.testing.expectEqual(@as(?*pg.List, null), empty.rawList());
+            try std.testing.expectEqual(@as(usize, 0), empty.len());
+            try std.testing.expect(empty.at(0) == null);
+            var it = empty.iterator();
+            try std.testing.expect(it.next() == null);
+        }
+    }
+
+    pub fn testScalarListsGrowInOrder() !void {
+        inline for (.{ .{ IntList, @as(c_int, -128) }, .{ OidList, @as(pg.Oid, std.math.maxInt(c_int) + 1) } }) |entry| {
+            const start = entry[1];
+            const T = @TypeOf(start);
+            var list = entry[0].init();
+            defer list.deinit();
+
+            for (0..128) |i| list.append(start + @as(T, @intCast(i)));
+            try std.testing.expectEqual(@as(usize, 128), list.len());
+            try std.testing.expect(list.at(128) == null);
+            try std.testing.expect(list.at(std.math.maxInt(usize)) == null);
+
+            const imported = try entry[0].initFrom(list.rawList());
+            var it = list.iterator();
+            for (0..128) |i| {
+                const expected = start + @as(T, @intCast(i));
+                try std.testing.expectEqual(@as(?T, expected), imported.at(i));
+                try std.testing.expectEqual(@as(?T, expected), it.next());
+            }
+            try std.testing.expect(it.next() == null);
+        }
+    }
 
     pub fn testIterator_emptyList() !void {
         var list = PointerListOf(i32).init();

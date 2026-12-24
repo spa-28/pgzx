@@ -87,7 +87,7 @@ pub inline fn VARTAG_SIZE(tag: anytype) usize {
 }
 
 pub inline fn VARATT_IS_4B(PTR: anytype) bool {
-    const header = @as([*c]varattrib_1b, @ptrCast(@alignCast(PTR))).*.va_header;
+    const header = @as([*c]const varattrib_1b, @ptrCast(@alignCast(PTR))).*.va_header;
     return if (native_endian == .big)
         (header & 0x80) == 0x00
     else
@@ -95,7 +95,7 @@ pub inline fn VARATT_IS_4B(PTR: anytype) bool {
 }
 
 pub inline fn VARATT_IS_4B_U(PTR: anytype) bool {
-    const header = @as([*c]varattrib_1b, @ptrCast(@alignCast(PTR))).*.va_header;
+    const header = @as([*c]const varattrib_1b, @ptrCast(@alignCast(PTR))).*.va_header;
     return if (native_endian == .big)
         (header & 0xC0) == 0x00
     else
@@ -103,7 +103,7 @@ pub inline fn VARATT_IS_4B_U(PTR: anytype) bool {
 }
 
 pub inline fn VARATT_IS_4B_C(PTR: anytype) bool {
-    const header = @as([*c]varattrib_1b, @ptrCast(@alignCast(PTR))).*.va_header;
+    const header = @as([*c]const varattrib_1b, @ptrCast(@alignCast(PTR))).*.va_header;
     return if (native_endian == .big)
         (header & 0xC0) == 0x40
     else
@@ -111,7 +111,7 @@ pub inline fn VARATT_IS_4B_C(PTR: anytype) bool {
 }
 
 pub inline fn VARATT_IS_1B(PTR: anytype) bool {
-    const header = @as([*c]varattrib_1b, @ptrCast(@alignCast(PTR))).*.va_header;
+    const header = @as([*c]const varattrib_1b, @ptrCast(@alignCast(PTR))).*.va_header;
     return if (native_endian == .big)
         (header & 0x80) == 0x80
     else
@@ -119,16 +119,16 @@ pub inline fn VARATT_IS_1B(PTR: anytype) bool {
 }
 
 pub inline fn VARATT_IS_1B_E(PTR: anytype) bool {
-    const header = @as([*c]varattrib_1b, @ptrCast(@alignCast(PTR))).*.va_header;
+    const header = @as([*c]const varattrib_1b, @ptrCast(@alignCast(PTR))).*.va_header;
     return header == if (native_endian == .big) 0x80 else 0x01;
 }
 
-pub inline fn VARATT_NOT_PAD_BYTE(PTR: anytype) @TypeOf(@as([*c]pg.uint8, @ptrCast(@alignCast(PTR))).* != @as(c_int, 0)) {
-    return @as([*c]pg.uint8, @ptrCast(@alignCast(PTR))).* != @as(c_int, 0);
+pub inline fn VARATT_NOT_PAD_BYTE(PTR: anytype) @TypeOf(@as([*c]const pg.uint8, @ptrCast(@alignCast(PTR))).* != @as(c_int, 0)) {
+    return @as([*c]const pg.uint8, @ptrCast(@alignCast(PTR))).* != @as(c_int, 0);
 }
 
 pub inline fn VARSIZE_4B(PTR: anytype) pg.uint32 {
-    const header = @as([*c]varattrib_4b, @ptrCast(@alignCast(PTR))).*.va_4byte.va_header;
+    const header = @as([*c]const varattrib_4b, @ptrCast(@alignCast(PTR))).*.va_4byte.va_header;
     return if (native_endian == .big)
         header & 0x3FFFFFFF
     else
@@ -136,31 +136,38 @@ pub inline fn VARSIZE_4B(PTR: anytype) pg.uint32 {
 }
 
 pub inline fn VARSIZE_1B(PTR: anytype) pg.uint32 {
-    const header: pg.uint32 = @as([*c]varattrib_1b, @ptrCast(@alignCast(PTR))).*.va_header;
+    const header: pg.uint32 = @as([*c]const varattrib_1b, @ptrCast(@alignCast(PTR))).*.va_header;
     return if (native_endian == .big)
         header & 0x7F
     else
         (header >> 1) & 0x7F;
 }
 
-pub inline fn VARTAG_1B_E(PTR: anytype) @TypeOf(@as([*c]varattrib_1b_e, @ptrCast(@alignCast(PTR))).*.va_tag) {
-    return @as([*c]varattrib_1b_e, @ptrCast(@alignCast(PTR))).*.va_tag;
+pub inline fn VARTAG_1B_E(PTR: anytype) @TypeOf(@as([*c]const varattrib_1b_e, @ptrCast(@alignCast(PTR))).*.va_tag) {
+    return @as([*c]const varattrib_1b_e, @ptrCast(@alignCast(PTR))).*.va_tag;
 }
 
-pub inline fn VARDATA_4B(PTR: anytype) @TypeOf(@as([*c]varattrib_4b, @ptrCast(@alignCast(PTR))).*.va_4byte.va_data()) {
-    return @as([*c]varattrib_4b, @ptrCast(@alignCast(PTR))).*.va_4byte.va_data();
+// Payload access is writable only when the input pointer is writable.
+fn VarattDataPtr(comptime T: type, comptime Ptr: type) type {
+    const info = @typeInfo(Ptr);
+    const ptr = if (info == .optional) @typeInfo(info.optional.child) else info;
+    return if (ptr.pointer.attrs.@"const") [*c]const T else [*c]T;
 }
 
-pub inline fn VARDATA_4B_C(PTR: anytype) @TypeOf(@as([*c]varattrib_4b, @ptrCast(@alignCast(PTR))).*.va_compressed.va_data()) {
-    return @as([*c]varattrib_4b, @ptrCast(@alignCast(PTR))).*.va_compressed.va_data();
+pub inline fn VARDATA_4B(PTR: anytype) @TypeOf(@as(VarattDataPtr(varattrib_4b, @TypeOf(PTR)), @ptrCast(@alignCast(PTR))).*.va_4byte.va_data()) {
+    return @as(VarattDataPtr(varattrib_4b, @TypeOf(PTR)), @ptrCast(@alignCast(PTR))).*.va_4byte.va_data();
 }
 
-pub inline fn VARDATA_1B(PTR: anytype) @TypeOf(@as([*c]varattrib_1b, @ptrCast(@alignCast(PTR))).*.va_data()) {
-    return @as([*c]varattrib_1b, @ptrCast(@alignCast(PTR))).*.va_data();
+pub inline fn VARDATA_4B_C(PTR: anytype) @TypeOf(@as(VarattDataPtr(varattrib_4b, @TypeOf(PTR)), @ptrCast(@alignCast(PTR))).*.va_compressed.va_data()) {
+    return @as(VarattDataPtr(varattrib_4b, @TypeOf(PTR)), @ptrCast(@alignCast(PTR))).*.va_compressed.va_data();
 }
 
-pub inline fn VARDATA_1B_E(PTR: anytype) @TypeOf(@as([*c]varattrib_1b_e, @ptrCast(@alignCast(PTR))).*.va_data()) {
-    return @as([*c]varattrib_1b_e, @ptrCast(@alignCast(PTR))).*.va_data();
+pub inline fn VARDATA_1B(PTR: anytype) @TypeOf(@as(VarattDataPtr(varattrib_1b, @TypeOf(PTR)), @ptrCast(@alignCast(PTR))).*.va_data()) {
+    return @as(VarattDataPtr(varattrib_1b, @TypeOf(PTR)), @ptrCast(@alignCast(PTR))).*.va_data();
+}
+
+pub inline fn VARDATA_1B_E(PTR: anytype) @TypeOf(@as(VarattDataPtr(varattrib_1b_e, @TypeOf(PTR)), @ptrCast(@alignCast(PTR))).*.va_data()) {
+    return @as(VarattDataPtr(varattrib_1b_e, @TypeOf(PTR)), @ptrCast(@alignCast(PTR))).*.va_data();
 }
 
 pub const VARATT_SHORT_MAX = @as(c_int, 0x7F);
@@ -274,12 +281,12 @@ pub inline fn VARDATA_ANY(PTR: anytype) @TypeOf(if (VARATT_IS_1B(PTR)) VARDATA_1
     return if (VARATT_IS_1B(PTR)) VARDATA_1B(PTR) else VARDATA_4B(PTR);
 }
 
-pub inline fn VARDATA_COMPRESSED_GET_EXTSIZE(PTR: anytype) @TypeOf(@as([*c]varattrib_4b, @ptrCast(@alignCast(PTR))).*.va_compressed.va_tcinfo & VARLENA_EXTSIZE_MASK) {
-    return @as([*c]varattrib_4b, @ptrCast(@alignCast(PTR))).*.va_compressed.va_tcinfo & VARLENA_EXTSIZE_MASK;
+pub inline fn VARDATA_COMPRESSED_GET_EXTSIZE(PTR: anytype) @TypeOf(@as([*c]const varattrib_4b, @ptrCast(@alignCast(PTR))).*.va_compressed.va_tcinfo & VARLENA_EXTSIZE_MASK) {
+    return @as([*c]const varattrib_4b, @ptrCast(@alignCast(PTR))).*.va_compressed.va_tcinfo & VARLENA_EXTSIZE_MASK;
 }
 
-pub inline fn VARDATA_COMPRESSED_GET_COMPRESS_METHOD(PTR: anytype) @TypeOf(@as([*c]varattrib_4b, @ptrCast(@alignCast(PTR))).*.va_compressed.va_tcinfo >> VARLENA_EXTSIZE_BITS) {
-    return @as([*c]varattrib_4b, @ptrCast(@alignCast(PTR))).*.va_compressed.va_tcinfo >> VARLENA_EXTSIZE_BITS;
+pub inline fn VARDATA_COMPRESSED_GET_COMPRESS_METHOD(PTR: anytype) @TypeOf(@as([*c]const varattrib_4b, @ptrCast(@alignCast(PTR))).*.va_compressed.va_tcinfo >> VARLENA_EXTSIZE_BITS) {
+    return @as([*c]const varattrib_4b, @ptrCast(@alignCast(PTR))).*.va_compressed.va_tcinfo >> VARLENA_EXTSIZE_BITS;
 }
 
 pub inline fn VARATT_EXTERNAL_GET_EXTSIZE(toast_pointer: anytype) @TypeOf(toast_pointer.va_extinfo & VARLENA_EXTSIZE_MASK) {
@@ -306,12 +313,17 @@ pub const TestSuite_Varatt = struct {
             if (native_endian == .big) @as(pg.uint32, buffer.len) else @as(pg.uint32, buffer.len) << 2,
             header,
         );
-        try std.testing.expect(VARATT_IS_4B(&buffer));
-        try std.testing.expect(VARATT_IS_4B_U(&buffer));
-        try std.testing.expect(!VARATT_IS_4B_C(&buffer));
-        try std.testing.expectEqual(@as(pg.uint32, buffer.len), VARSIZE(&buffer));
-        try std.testing.expectEqual(@as(usize, 3), VARSIZE_ANY_EXHDR(&buffer));
-        try std.testing.expectEqualStrings("zig", VARDATA_ANY(&buffer)[0..3]);
+        const value: *const pg.varlena = @ptrCast(&buffer);
+        try std.testing.expect(VARATT_IS_4B(value));
+        try std.testing.expect(VARATT_IS_4B_U(value));
+        try std.testing.expect(!VARATT_IS_4B_C(value));
+        try std.testing.expectEqual(@as(pg.uint32, buffer.len), VARSIZE(value));
+        try std.testing.expectEqual(@as(usize, buffer.len), VARSIZE_ANY(value));
+        try std.testing.expectEqual(@as(usize, 3), VARSIZE_ANY_EXHDR(value));
+        const data = VARDATA_ANY(value);
+        comptime std.debug.assert(@typeInfo(@TypeOf(data)).pointer.attrs.@"const");
+        try std.testing.expectEqualStrings("zig", data[0..3]);
+        comptime std.debug.assert(!@typeInfo(@TypeOf(VARDATA_ANY(&buffer))).pointer.attrs.@"const");
     }
 
     pub fn testShortValue() !void {
@@ -324,13 +336,15 @@ pub const TestSuite_Varatt = struct {
             if (native_endian == .big) @as(u8, buffer.len) | 0x80 else @as(u8, buffer.len) << 1 | 0x01,
             buffer[0],
         );
-        try std.testing.expect(VARATT_IS_1B(&buffer));
-        try std.testing.expect(!VARATT_IS_1B_E(&buffer));
-        try std.testing.expect(VARATT_IS_SHORT(&buffer));
-        try std.testing.expect(VARATT_IS_EXTENDED(&buffer));
-        try std.testing.expectEqual(@as(pg.uint32, buffer.len), VARSIZE_SHORT(&buffer));
-        try std.testing.expectEqual(@as(usize, 3), VARSIZE_ANY_EXHDR(&buffer));
-        try std.testing.expectEqualStrings("zig", VARDATA_SHORT(&buffer)[0..3]);
+        const value: *const anyopaque = &buffer;
+        try std.testing.expect(VARATT_NOT_PAD_BYTE(value));
+        try std.testing.expect(VARATT_IS_1B(value));
+        try std.testing.expect(!VARATT_IS_1B_E(value));
+        try std.testing.expect(VARATT_IS_SHORT(value));
+        try std.testing.expect(VARATT_IS_EXTENDED(value));
+        try std.testing.expectEqual(@as(pg.uint32, buffer.len), VARSIZE_SHORT(value));
+        try std.testing.expectEqual(@as(usize, 3), VARSIZE_ANY_EXHDR(value));
+        try std.testing.expectEqualStrings("zig", VARDATA_SHORT(value)[0..3]);
     }
 
     pub fn testCompressedValue() !void {
@@ -340,7 +354,9 @@ pub const TestSuite_Varatt = struct {
         SET_VARSIZE_4B_C(&buffer, buffer.len);
         std.mem.copyForwards(u8, VARDATA_4B_C(&buffer)[0..3], "zig");
 
-        const header = @as([*c]varattrib_4b, @ptrCast(&buffer)).*.va_compressed.va_header;
+        const compressed = &@as(*varattrib_4b, @ptrCast(&buffer)).va_compressed;
+        compressed.va_tcinfo = (@as(pg.uint32, 1) << VARLENA_EXTSIZE_BITS) | 3;
+        const header = compressed.va_header;
         try std.testing.expectEqual(
             if (native_endian == .big)
                 @as(pg.uint32, buffer.len) | 0x40000000
@@ -348,10 +364,13 @@ pub const TestSuite_Varatt = struct {
                 @as(pg.uint32, buffer.len) << 2 | 0x02,
             header,
         );
-        try std.testing.expect(VARATT_IS_4B(&buffer));
-        try std.testing.expect(VARATT_IS_COMPRESSED(&buffer));
-        try std.testing.expectEqual(@as(pg.uint32, buffer.len), VARSIZE_4B(&buffer));
-        try std.testing.expectEqualStrings("zig", VARDATA_4B_C(&buffer)[0..3]);
+        const value: *const anyopaque = &buffer;
+        try std.testing.expect(VARATT_IS_4B(value));
+        try std.testing.expect(VARATT_IS_COMPRESSED(value));
+        try std.testing.expectEqual(@as(pg.uint32, buffer.len), VARSIZE_4B(value));
+        try std.testing.expectEqual(3, VARDATA_COMPRESSED_GET_EXTSIZE(value));
+        try std.testing.expectEqual(1, VARDATA_COMPRESSED_GET_COMPRESS_METHOD(value));
+        try std.testing.expectEqualStrings("zig", VARDATA_4B_C(value)[0..3]);
     }
 
     pub fn testExternalValue() !void {
@@ -360,14 +379,15 @@ pub const TestSuite_Varatt = struct {
         SET_VARTAG_1B_E(&buffer, VARTAG_INDIRECT);
 
         try std.testing.expectEqual(if (native_endian == .big) @as(u8, 0x80) else 0x01, buffer[0]);
-        try std.testing.expect(VARATT_IS_1B(&buffer));
-        try std.testing.expect(VARATT_IS_EXTERNAL(&buffer));
-        try std.testing.expect(VARATT_IS_EXTERNAL_INDIRECT(&buffer));
-        try std.testing.expectEqual(@as(pg.uint8, @intCast(VARTAG_INDIRECT)), VARTAG_EXTERNAL(&buffer));
-        try std.testing.expectEqual(@as(usize, buffer.len), VARSIZE_EXTERNAL(&buffer));
+        const value: *const anyopaque = &buffer;
+        try std.testing.expect(VARATT_IS_1B(value));
+        try std.testing.expect(VARATT_IS_EXTERNAL(value));
+        try std.testing.expect(VARATT_IS_EXTERNAL_INDIRECT(value));
+        try std.testing.expectEqual(@as(pg.uint8, @intCast(VARTAG_INDIRECT)), VARTAG_EXTERNAL(value));
+        try std.testing.expectEqual(@as(usize, buffer.len), VARSIZE_EXTERNAL(value));
         try std.testing.expectEqual(
             @intFromPtr(&buffer) + VARHDRSZ_EXTERNAL,
-            @intFromPtr(VARDATA_EXTERNAL(&buffer)),
+            @intFromPtr(VARDATA_EXTERNAL(value)),
         );
     }
 };

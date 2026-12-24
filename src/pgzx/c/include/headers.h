@@ -10,6 +10,7 @@
 
 #include "postgres_ext.h"
 #include "fmgr.h"
+#include "utils/tuplestore.h"
 #include "miscadmin.h"
 // Angle include: -I list picks our PG15 shim first, whose include_next
 // then resolves the real header on PG16+.
@@ -18,6 +19,7 @@
 #include "access/tsmapi.h"
 #include "access/xact.h"
 #include "commands/event_trigger.h"
+#include "commands/trigger.h"
 #include "catalog/binary_upgrade.h"
 #include "catalog/catalog.h"
 #include "catalog/catversion.h"
@@ -111,6 +113,7 @@
 #include "nodes/lockoptions.h"
 #if PG_VERSION_NUM >= 160000
 #include "nodes/miscnodes.h"
+#include "nodes/multibitmapset.h"
 #endif
 #include "nodes/makefuncs.h"
 #include "nodes/memnodes.h"
@@ -123,6 +126,11 @@
 #include "nodes/plannodes.h"
 #include "nodes/primnodes.h"
 #include "nodes/print.h"
+#if PG_VERSION_NUM >= 160000
+#include "nodes/queryjumble.h"
+#else
+#include "utils/queryjumble.h"
+#endif
 #include "nodes/readfuncs.h"
 #include "nodes/replnodes.h"
 #include "nodes/subscripting.h"
@@ -176,7 +184,11 @@
 #include "utils/datum.h"
 #include "utils/hsearch.h"
 #include "utils/datetime.h"
+#include "utils/date.h"
 #include "utils/guc.h"
+#if PG_VERSION_NUM >= 160000
+#include "utils/guc_hooks.h"
+#endif
 #include "utils/guc_tables.h"
 #include "utils/memutils.h"
 #include "utils/pg_rusage.h"
@@ -184,6 +196,7 @@
 #include "utils/timestamp.h"
 #include "utils/wait_event.h"
 #include "utils/jsonb.h"
+#include "utils/inet.h"
 #include "utils/syscache.h"
 #include "utils/lsyscache.h"
 #include "utils/varlena.h"
@@ -196,5 +209,77 @@
 #include "tcop/utility.h"
 // libpq support
 #include "libpq-fe.h"
+#include "libpq-events.h"
 #include "libpq/libpq-be.h"
 #include "libpqsrv.h"
+
+/* Minimal funcapi.h declarations, verified against PostgreSQL 15-19.
+ * Including the whole header makes translate-c synthesize an `args` method
+ * for extract_variadic_args, colliding with FunctionCallInfo's flexible array.
+ * No backend structs or version-dependent layouts are duplicated here. */
+#ifndef FUNCAPI_H
+typedef enum TypeFuncClass
+{
+    TYPEFUNC_SCALAR,
+    TYPEFUNC_COMPOSITE,
+    TYPEFUNC_COMPOSITE_DOMAIN,
+    TYPEFUNC_RECORD,
+    TYPEFUNC_OTHER
+} TypeFuncClass;
+extern TypeFuncClass get_call_result_type(FunctionCallInfo fcinfo,
+                                         Oid *resultTypeId,
+                                         TupleDesc *resultTupleDesc);
+#define MAT_SRF_USE_EXPECTED_DESC 0x01
+#define MAT_SRF_BLESS 0x02
+/* bits32 in PG15-18 is a typedef of uint32; PG19 uses uint32 directly. */
+extern void InitMaterializedSRF(FunctionCallInfo fcinfo, uint32 flags);
+#endif
+
+/* Physical one-based attribute access. False means absent (outputs unchanged);
+ * a dropped attribute is present but returns InvalidOid. No allocation/errors. */
+extern bool pgzx_tuple_attribute(TupleDesc desc, int attnum,
+                                 Oid *type_oid, int32 *typmod);
+/* Native composite descriptor validation and record deformation/formation.
+ * Lookup references are released on every success and ERROR path. */
+extern bool pgzx_composite_validate(Oid oid, int count, const char *const *names,
+                                    const Oid *oids);
+extern bool pgzx_composite_deform(Datum value, Oid oid, int count, Datum *values,
+                                  bool *nulls);
+extern Datum pgzx_composite_form(Oid oid, int count, const Datum *values,
+                                 const bool *nulls);
+/* Native attgenerated marker of a validated, live attribute. */
+extern char pgzx_tuple_generation(TupleDesc desc, int attnum);
+extern Datum pgzx_tuple_getattr(HeapTuple tuple, TupleDesc desc, int attnum,
+                                bool *isnull);
+
+/* Read and build the variable-length inet/cidr representation without
+ * exporting the version-specific macro expansion to Zig. */
+extern bool pgzx_network_decode(const void *source, unsigned char *family,
+                                unsigned char *bits, unsigned char address[16]);
+extern void *pgzx_network_encode(unsigned char family, unsigned char bits,
+                                 const unsigned char address[16]);
+
+/* Exact, qualified catalog identity and native enum I/O. InvalidOid means
+ * absent, undefined, wrong category/layout, or wrong extension membership. */
+extern Oid pgzx_named_type(const char *schema, const char *extension,
+                           const char *name, char category);
+extern Oid pgzx_named_array_type(Oid element);
+extern bool pgzx_custom_storage(Oid oid, int16 length, char alignment);
+extern char *pgzx_enum_label(Datum value);
+extern Datum pgzx_enum_value(Oid oid, const char *label);
+
+/* Typed wrappers avoid signed/size_t arithmetic in translated array macros. */
+static inline int *pgzx_array_lower_bounds(ArrayType *array)
+{
+    return ARR_LBOUND(array);
+}
+
+static inline Size pgzx_array_overhead(int ndims, int nelems, bool hasnulls)
+{
+    return hasnulls ? ARR_OVERHEAD_WITHNULLS(ndims, nelems) : ARR_OVERHEAD_NONULLS(ndims);
+}
+
+static inline Size pgzx_array_data_offset(ArrayType *array)
+{
+    return ARR_DATA_OFFSET(array);
+}

@@ -1,0 +1,5 @@
+\pset format unaligned
+SELECT hello() = 'Hello, world!' AS hello_ok;
+hello_ok
+t
+(1 row)

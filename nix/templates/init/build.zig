@@ -5,6 +5,15 @@ const std = @import("std");
 const PGBuild = @import("pgzx").Build;
 
 pub fn build(b: *std.Build) void {
+    comptime {
+        if (@import("builtin").zig_version.order(.{ .major = 0, .minor = 17, .patch = 1 }) == .lt or
+            !@hasField(PGBuild.PGRegressOptions, "output_dir"))
+        {
+            @compileError("This starter requires Zig 0.17.1 or newer and pgzx with PGRegressOptions.output_dir. " ++
+                "See README.md to use the same pgzx checkout for nix develop and build.zig.zon.");
+        }
+    }
+
     // Project meta data
     const name = "my_extension";
     const version = PGBuild.ExtensionVersion{ .major = 0, .minor = 1 };
@@ -26,19 +35,26 @@ pub fn build(b: *std.Build) void {
         .root_dir = ".",
     });
     ext.lib.root_module.addImport("pgzx", pgzx);
-    b.getInstallStep().dependOn(&ext.step);
+    b.getInstallStep().dependOn(ext.step);
 
-    // Configure pg_regress based testing for the current extension.
+    const regress = b.step("pg_regress", "Run regression tests on a disposable PostgreSQL instance");
+    const socket = b.option([]const u8, "test-socket", "Private PostgreSQL Unix socket directory") orelse "";
+    if (!std.fs.path.isAbsolute(socket) or std.mem.findScalar(u8, socket, ',') != null) {
+        regress.dependOn(&b.addFail("Use ./test.sh to run regressions on a private PostgreSQL instance").step);
+        return;
+    }
+
     const extest = pgbuild.addRegress(.{
+        .db_host = socket,
         .db_user = "postgres",
         .db_port = 5432,
         .root_dir = ".",
-        .scripts = &[_][]const u8{
-            "char_count_test",
-        },
+        .output_dir = b.pathJoin(&.{ socket, "regress" }),
+        .scripts = &.{"hello"},
+        .load_extensions = &.{name},
     });
-
-    // Make regression tests available to `zig build`
-    var regress = b.step("pg_regress", "Run regression tests");
+    extest.removeEnvironmentVariable("PGHOSTADDR");
+    extest.removeEnvironmentVariable("PGSERVICE");
+    extest.step.dependOn(ext.step);
     regress.dependOn(&extest.step);
 }

@@ -35,7 +35,9 @@ The following sample extensions (ordered from simple to complex) show how to use
 ## Docs
 
 
-The reference documentation is available at [here](https://xataio.github.io/pgzx/#docs.pgzx).
+The [checked-in API reference](docs/) was generated with Zig 0.17.1 and PostgreSQL 19 headers. It is a PG19 reference snapshot, while the default Nix development shell is PG18. Native bindings follow the selected server headers, so declarations can differ by PostgreSQL major version. The [Xata upstream site](https://xataio.github.io/pgzx/) is maintained separately.
+
+To browse the current source, run `zig build serve_docs` in the development shell and open [the local API reference](http://127.0.0.1:8080/#docs). Use the `pg19` shell for PostgreSQL 19 bindings. `zig build docs` writes to `zig-out/share/pgzx/docs` without changing the checked-in snapshot.
 
 We recommend checking the examples in the section above to understand how to use pgzx. The next sections contain a high-level walkthrough of the most important utilities and how they relate to the Postgres internals.
 
@@ -50,7 +52,7 @@ We will create a new project folder for our new extension and initialize the fol
 ```
 $ mkdir my_extension
 $ cd my_extension
-$ nix flake init -t github:xataio/pgzx
+$ nix flake init -t github:spa-28/pgzx
 ```
 
 This step will create a working extension named 'my_extension'. The extension exports a hello world function named `hello()`.
@@ -88,6 +90,8 @@ To report errors during execution, use the [Error][docs_Error] or [ErrorThrow][d
 
 The elog module also exports functions that resemble the C API including functions like `ereport`, `errcode`, or `errmsg`.
 
+Use `pgzx.elog.supports_soft_errors` before constructing an `ErrorSaveContext` (available on PostgreSQL 16 and later). On PostgreSQL 15, `errsave` raises an ordinary `ERROR`, and `errsaveNoJump` returns `error.PGErrorStack`; neither saves a soft error.
+
 If you browse through the Postgres source code, you'll see the [PG_TRY / PG_CATCH / PG_FINALLY](https://github.com/postgres/postgres/blob/master/src/include/utils/elog.h#L318) macros used as a form of "exception handling" in C, catching errors raised by the [ereport](https://www.postgresql.org/docs/current/error-message-reporting.html) family of functions. These macros make use of long jumps (i.e. jumps across function boundaries) to the "catch/finally" destination. This means we need to be careful when calling Postgres functions from Zig. For example, if the called C function raises an `ereport` error, the long jump might skip the Zig code that would have cleaned up resources (e.g. `errdefer`).
 
 pgzx offers an alternative Zig implementation for the PG_TRY family of macros. This typically looks in code something like this:
@@ -114,14 +118,27 @@ The above code pattern is implemented in a [wrap][docs_wrap] convenience functio
 
 Postgres uses a [memory context system](https://github.com/postgres/postgres/blob/master/src/backend/utils/mmgr/README) to manage memory. Memory allocated in a context can be freed all at once (for example, when a query execution is finished), which simplifies memory management significantly, because you only need to track contexts, not individual allocations. Contexts are also hierarchical, so you can create a context that is a child of another context, and when the parent context is freed, all children are freed as well.
 
-pgzx offers custom wrapper Zig allocators that use Postgres' memory context system. The [pgzx.mem.createAllocSetContext][docs_createAllocSetContext] function creates an [pgzx.mem.MemoryContextAllocator][docs_MemoryContextAllocator] that you can use as a Zig allocator. For example:
+Prefer a [context-bound allocator][docs_MemoryContextAllocator] for buffers and collections that may grow while another PostgreSQL context is active. Create a child context with [createAllocSetContext][docs_createAllocSetContext] and pass the same allocator to every operation on the collection:
 
 ```zig
     var memctx = try pgzx.mem.createAllocSetContext("zig_context", .{ .parent = pg.CurrentMemoryContext });
+    defer memctx.deinit();
     const allocator = memctx.allocator();
+
+    var buffer: std.ArrayList(u8) = .empty;
+    defer buffer.deinit(allocator);
+    try buffer.appendSlice(allocator, "payload");
 ```
 
-In the above, note the use of `pg.CurrentMemoryContext` as the parent context. This is the context of the current query execution, and it will be freed when the query is finished. This means that the memory allocated with `allocator` will be freed at the same time.
+Growth stays in `memctx` even if a different context is current. Choose a parent that lives as long as the buffer, and keep `memctx` in place until the collection is done with its allocator. To allocate in an existing context instead, use `MemoryContextAllocator.init(context, .{})`; don't call `deinit` on that wrapper unless you own the context.
+
+With the default allocation flags, alignment above PostgreSQL's `MAXIMUM_ALIGNOF` requires both headers and a running server from PostgreSQL 16.15+, 17.11+, 18.5+, or a final PostgreSQL 19 release. On older releases and PostgreSQL 19 prereleases, those requests return Zig's `error.OutOfMemory` without raising a PostgreSQL error. Starting with PostgreSQL 16, a memory context allocator created with `.flags = 0` can request higher alignment on these builds, but allocation failure may raise PostgreSQL `ERROR` instead. PostgreSQL 15 does not support higher alignment.
+
+Slab contexts require allocations of exactly `chunk_size` bytes. pgzx rejects alignment above `MAXIMUM_ALIGNOF` on slabs regardless of flags or PostgreSQL version, because PostgreSQL would add padding to the requested size. Use an AllocSet for over-aligned or growable buffers.
+
+Use `PGCurrentContextAllocator` for scratch data scoped to the current context. Call its `remap` directly to grow an existing buffer in its original context or get `null` with the old buffer intact. In contrast, Zig's `realloc` may retry a failed remap by allocating in the current context.
+
+For PostgreSQL's native behavior, call `pgzx.pg.repalloc` explicitly on a live PostgreSQL allocation. Use the returned pointer: the address can change, but the owning context does not. Unlike direct `remap`, native `repalloc` raises PostgreSQL `ERROR` on allocation failure.
 
 It's also possible to register a callback for when the memory context is destroyed or reset. This is useful to free or close resources that are tied to the context (e.g. sockets). pgzx provides an utility to register a callback:
 
@@ -134,15 +151,209 @@ It's also possible to register a callback for when the memory context is destroy
 
 ### Function manager
 
-pgzx has utilities for registering functions, written in Zig, that are then available to call over SQL. This is done, for example, via the [PG_FUNCTION_V1][docs_PG_FUNCTION_V1] function:
+For raw ABI control, use `PG_FUNCTION_INFO_V1` with a C-ABI callback taking `pgzx.pg.FunctionCallInfo` and returning `pgzx.pg.Datum`. Existing [PG_FUNCTION_V1][docs_PG_FUNCTION_V1] and `PG_EXPORT` registrations retain their legacy converters; they do not opt into the typed SQL contract.
 
-```
+For checked scalar arguments and results, register explicitly with `pgzx.sql.function`:
+
+```zig
 comptime {
-    pgzx.PG_FUNCTION_V1("my_function", myFunction);
+    pgzx.sql.function("my_function", myFunction);
+}
+
+fn myFunction(value: ?i32) ?i32 {
+    return value;
 }
 ```
 
-The parameters are received from Postgres serialized, but pgzx automatically deserializes them into Zig types.
+The scalar mappings include PostgreSQL `integer` (`int4`) to `i32`, `text` to `[]const u8`, `bytea` to `sql.Bytea`, and `uuid` to `sql.Uuid`. The other public wrappers are `sql.Oid`, `sql.Char`, `sql.Name`, `sql.CString`, `sql.Array(T)`, `sql.Jsonb`, `sql.Numeric`, `sql.Date`, `sql.Time`, `sql.Timestamp`, `sql.TimestampTz`, `sql.Interval`, `sql.Inet`, `sql.Cidr`, and the `sql.Address` network helper. Do not substitute unsigned integers, raw `pg.Datum`, or sentinel-slice aliases for the named wrappers.
+
+`?T` represents SQL NULL, but it does not bypass type checking: pgzx resolves the expected OID before inspecting NULL or data. It accepts a domain only when its base type is exactly `T`; a mismatched typed NULL is rejected, and a NULL for non-optional `T` returns `error.UnexpectedNullValue`. To migrate a legacy registration, replace its `PG_FUNCTION_V1` call with `sql.function` and keep its handwritten `CREATE FUNCTION` declaration aligned with the callback. Optional arguments require `CALLED ON NULL INPUT`, not `STRICT`. `sql.signature` remains metadata only; leave low-level ABI callbacks on the raw path.
+
+#### Native values and arrays
+
+Use `const sql = pgzx.sql;` in the following examples. `sql.Jsonb` and `sql.Numeric` retain PostgreSQL values, not JSON strings or Zig floats. These native values support `try T.parse(bytes)` and `try value.toText()` using PostgreSQL input/output rules. Text output follows server `DateStyle`, `TimeZone`, and `IntervalStyle` settings where applicable.
+
+| Zig | SQL | Representation |
+| --- | --- | --- |
+| `sql.Jsonb` | `jsonb` | Native JSONB; `try sql.Jsonb.parse("null")` is not SQL NULL |
+| `sql.Numeric` | `numeric` | Exact decimal, including scale and special values |
+| `sql.Date` | `date` | Days since 2000-01-01 |
+| `sql.Time` | `time` | Microseconds since midnight |
+| `sql.Timestamp` | `timestamp` | Microseconds since 2000-01-01 without time zone |
+| `sql.TimestampTz` | `timestamptz` | Microseconds since 2000-01-01 UTC |
+| `sql.Interval` | `interval` | Separate `months: i32`, `days: i32`, and `microseconds: i64`; no normalization |
+| `sql.Inet` | `inet` | `address: sql.Address` and `prefix: u8` |
+| `sql.Cidr` | `cidr` | `address: sql.Address` and `prefix: u8` |
+
+`sql.Address` is either `.v4: [4]u8` or `.v6: [16]u8`. Prefixes are `0..32` for IPv4 and `0..128` for IPv6. `Inet` preserves host bits; `Cidr` rejects host bits after its prefix. On PostgreSQL 17 and later, `Interval.parse`/`toText` also round-trip `-infinity` and `infinity`.
+
+`sql.Array(T)` is **one SQL column**. Pass a non-optional element type, not a nested array type. For example, this represents the PostgreSQL `integer[]` value `[0:1][-2:-1]={{1,NULL},{3,4}}`:
+
+```zig
+const grid = try sql.Array(i32).init(&.{ 2, 2 }, &.{ 0, -2 }, &.{ 1, null, 3, 4 });
+```
+
+`dimensions` and `lower_bounds` describe the shape. `elements` is a flat, row-major slice of `?T` values. Zero dimensions with no elements represents an empty array; use `?sql.Array(i32)` for a nullable array. Keep the slices passed to `init` alive while using the array. To return an array built from local buffers, call `try grid.copy()` before leaving their scope. The copy belongs to the current PostgreSQL memory context, which must outlive the caller's use of the copy. The same context rule applies to `Jsonb.copy()` and `Numeric.copy()`.
+
+#### Named values, composites, and custom codecs
+
+`sql.Identity` requires exactly one qualifier: `.schema` resolves that exact schema, while `.extension` resolves the extension's current schema and verifies its object membership. Neither uses `search_path`, and an extension-qualified type keeps resolving after `ALTER EXTENSION ... SET SCHEMA`. Identifiers are nonempty, NUL-free, and shorter than `NAMEDATALEN`. Named wrappers retain no static catalog OID: every use resolves and validates the current identity. A dropped/recreated type or changed extension membership makes an existing prepared plan fail with `error.SqlTypeMismatch`; close and prepare it again.
+
+```zig
+const pgzx = @import("pgzx");
+const sql = pgzx.sql;
+const ddl = sql.ddl;
+
+const Mood = pgzx.sql.Enum(.{ .extension = "demo", .name = "mood" }, enum { sad, ok });
+fn echoMood(x: Mood) Mood {
+    return x;
+}
+
+pub const items = .{
+    ddl.function("echo_mood", "demo_echo_mood", echoMood, .{}),
+    ddl.define(Mood),
+};
+```
+
+`sql.Enum(identity, E)` requires an exhaustive Zig enum. PostgreSQL labels must match the Zig field names; neither tag values nor declaration order are converted by ordinal. `sql.Composite(identity, Row)` requires a named, non-tuple struct; its field names, order, and SQL type OIDs must match the catalog definition. Both named values, including `sql.Array(Named)`, are validated against their exact catalog identity. A borrowed composite includes row-scoped borrowed fields; call `try value.copy()` while that row is live to retain it.
+
+`sql.Custom(identity, Codec)` wraps an installed base type. Its codec needs `Value`, `storage: sql.StorageLayout`, `encode(value: Value) ![]const u8`, and `decode(bytes: []const u8) !Value`. `parse(text: []const u8) !Value` and `format(value: Value) ![:0]const u8` are additionally required only when `sql.baseType` or `ddl.base` supplies input/output functions for a new base type.
+
+`storage.length` is the payload size excluding a varlena header: it is a fixed length from 1 through 32767 or `null` for variable storage. Variable storage permits only `.int` or `.double` alignment. Any hook-returned storage that a value or output references must be valid in `CurrentMemoryContext`, never a temporary local frame. `Custom.copy()` promotes its payload to that context; do this while a borrowed value is live, since returning a borrowed custom value fails with `error.BorrowedResult`. Use `sql.baseType` with handwritten SQL, or `ddl.base` below for generated input/output declarations.
+
+#### Opt-in generated extension SQL
+
+Handwritten control files, install directories, and SQL remain the default. Keep the normal library/control installation and add generation as a separate step for a declarations module exporting `pub const items`:
+
+```zig
+b.getInstallStep().dependOn(&project.installExtensionDir().step);
+b.getInstallStep().dependOn(&project.installExtensionLib().step);
+const gen = project.installExtensionSql(b.path("src/declarations.zig"));
+b.step("sql", "Generate extension SQL").dependOn(gen);
+```
+
+`zig build -p "$PG_HOME"` installs the library and control files. Run `zig build sql -p "$PG_HOME"` separately to install the generated script. For the [relocatable demo](ci/ddl/build.zig), project version `1.0` produces `demo--1.0.sql`. Its handwritten [demo.control](ci/ddl/extension/demo.control) is:
+
+```ini
+default_version = '1.0'
+relocatable = true
+requires = 'plpgsql'
+module_pathname = '$libdir/demo'
+```
+
+Register the same declarations from the backend root with `comptime { sql.ddl.register(@import("declarations.zig").items); }`. The [external fixture declarations](ci/ddl/src/declarations.zig), [generated-install checks](ci/ddl/check.sql), and [consumer test](ci/test-ddl.sh) are executable examples. Generation refuses a manual source script with its generated filename; at the destination it accepts only identical regular-file bytes and refuses a differing file, directory, or symlink.
+
+Use `ddl.define`, `ddl.base`, `ddl.function`, `ddl.setFunction`, `ddl.aggregate`, `ddl.trigger`, and `ddl.requires` in `items`. `define` and `base` allow `.schema` identities for exact-schema objects or this extension's `.extension` identities for relocatable owned names; a foreign extension-owned definition is rejected. For a foreign type, use `ddl.requires("foreign", "fixed_schema")` and also list `foreign` in the control file's `requires`: rendered names use that fixed schema, never `search_path` or extension substitutions, and its relocation policy remains manual. The declarations module is compiled into a target object with the extension's selected target and optimization metadata; pgzx extracts its SQL bytes and rejects metadata disagreement before installation. It does not execute callbacks or import the backend root to generate SQL.
+
+Generation deliberately leaves policy handwritten: keep the control file, grants, postscript, and trigger targets in your extension source. Require `plpgsql` in the control file when generating extension-local types or aggregates. A `DO` block rejects local type names that collide with `pg_catalog`. Generated aggregates qualify both support functions with the actual installation schema, even when a built-in has the same signature. Generation rejects duplicate callback symbols and SQL overloads. A named reference, including an array element, must match the declared type's category and SQL representation: enum labels, ordered composite field names and types, or base storage length and alignment. The Zig types need not be identical. `STRICT` aggregate steps require either an explicit `initial` value or a first input with the state type; optional inputs cannot be `STRICT`. `ddl.base` generates `STRICT` input and output functions, but does not infer volatility: PostgreSQL may warn about the omitted volatility, and callers must not treat those functions as immutable.
+
+#### Sets, aggregates and triggers
+
+Use separate registrations for server callbacks. As with `sql.function`, declare the SQL objects in your extension script. For example:
+
+```zig
+fn series(out: *sql.SetOf(i32), n: i32) !void {
+    var i: i32 = 0;
+    while (i < n) : (i += 1) try out.put(i);
+}
+
+fn smallest(state: ?i32, x: ?i32) ?i32 {
+    const n = x orelse return state;
+    return @min(state orelse n, n);
+}
+
+fn result(state: ?i32) ?i32 {
+    return state;
+}
+
+fn checkQuantity(t: *sql.Trigger) !sql.TriggerAction {
+    if (try t.new(?i32, 1)) |n| {
+        if (n < 0) return .skip;
+    } else {
+        try t.setNew(1, @as(i32, 0));
+    }
+    return .proceed;
+}
+
+comptime {
+    sql.setFunction("series", series);
+    sql.aggregate("smallest_step", smallest, "smallest_final", result);
+    sql.trigger("check_quantity", checkQuantity);
+}
+```
+
+```sql
+CREATE FUNCTION series(integer) RETURNS SETOF integer
+    AS 'MODULE_PATHNAME', 'series' LANGUAGE C STRICT;
+CREATE FUNCTION smallest_step(integer, integer) RETURNS integer
+    AS 'MODULE_PATHNAME', 'smallest_step' LANGUAGE C;
+CREATE FUNCTION smallest_final(integer) RETURNS integer
+    AS 'MODULE_PATHNAME', 'smallest_final' LANGUAGE C;
+CREATE AGGREGATE smallest(integer) (
+    SFUNC = smallest_step, STYPE = integer, FINALFUNC = smallest_final
+);
+CREATE FUNCTION check_quantity() RETURNS trigger
+    AS 'MODULE_PATHNAME', 'check_quantity' LANGUAGE C;
+CREATE TABLE stock (quantity integer);
+CREATE TRIGGER check_quantity BEFORE INSERT OR UPDATE ON stock
+    FOR EACH ROW EXECUTE FUNCTION check_quantity();
+```
+
+* `series(3)` emits `0`, `1`, `2`. PostgreSQL materializes the set; the sink is not an SQL parameter. For `RETURNS TABLE`, pass a named struct to `sql.SetOf` and match its fields to SQL columns **by position**. `put` copies each row. Output columns with domains or type modifiers such as `numeric(3,0)` are rejected, even for an empty set.
+* `smallest` ignores NULLs and returns NULL for empty or all-NULL input. PostgreSQL owns each group's state. Use an ordinary SQL type, not `internal`. The support functions are for ordinary aggregation, not direct calls, window execution or parallel combination.
+* `check_quantity` skips negative quantities and replaces NULL with zero. `old` and `new` read one-based columns when the corresponding row exists. Only `BEFORE ROW INSERT/UPDATE` can call `setNew`; it rejects generated columns, domains and type modifiers. Check `t.event`, `t.timing` and `t.level` when sharing callbacks. Statement triggers have no rows. PostgreSQL ignores the action for `AFTER` and statement triggers.
+
+Stored generated columns are readable in `OLD` and in `AFTER` triggers' `NEW` rows. Reading them in `BEFORE NEW`, or reading a virtual generated column in either row, returns `error.SqlTriggerOperation` even for `?T`: an unavailable value is not SQL NULL.
+
+### SPI queries and ownership
+
+Replace free `spi.query` / `spi.queryTyped` calls with `Session.query` / `Session.queryTyped`. `spi.connect()` now returns the session, which captures the caller's current memory context **before** entering SPI. For example, return a safe copy rather than a view into a freed result:
+
+```zig
+fn readLabel() ![]const u8 {
+    const s = try pgzx.spi.connect();
+    defer pgzx.spi.finish();
+    var rows = try s.query("SELECT 'ready'::text", .{});
+    defer rows.deinit();
+    if (!rows.next()) return error.NoRows;
+    return try rows.get([]const u8, 1);
+}
+```
+
+Register cleanup in this order so Zig's reverse-order `defer` runs `rows.deinit()` **before** `spi.finish()`. Finish nested SPI frames in stack order: open a child session for nested queries, deinitialize its rows and finish it before querying through the parent session again. Parent rows can still be read while a child frame is active; their copy destination remains the parent's captured caller context. Do not query through a session whose frame is not on top, or access rows after their frame is finished. Deinitializing rows releases their tuple table and borrowed scratch and makes the iterator inert.
+
+Columns are **one-based**: use `rows.get(i32, 1)` for an `int4` first column, not `i64`. Call `rows.next()` before reading: `false` means no row, whereas `(try rows.get(?i32, 1)) == null` means a present row contains SQL NULL. A non-optional read of NULL returns `error.UnexpectedNullValue`; a type mismatch returns `error.SqlTypeMismatch`, and a missing column returns `error.SPINoAttribute`, not NULL. With `queryTyped(?T, ...)`, the outer optional returned by `next()` distinguishes no row from the inner SQL NULL.
+
+`rows.get` copies reference-backed values into the session's captured caller context. The returned text above survives both `rows.deinit()` and this `finish()`, **not** a later reset or deletion of that caller context. Choose a caller context that outlives the returned data; a child session's caller may itself be an outer SPI frame. `rows.getBorrowed` returns row-scoped views that must not escape the current row: they expire at the next `next()` call (including EOF) or `deinit()`. Keep the `Rows` value in place after borrowing. Detoasting may allocate, so borrowed reads do not promise zero allocations. These are materialized SPI results, not cursor streaming.
+
+#### Prepared statements and cursors
+
+`Session.prepare` binds a struct or tuple in declaration order (`$1`, `$2`, …). Reuse the plan with `query`, `queryTyped`, `exec` (returns an SPI status, not a row count), or `cursor`. A forward-only cursor fetches one batch at a time instead of materializing the whole result in one `Rows`.
+
+```zig
+fn sumSeries(stop: i32) !i64 {
+    const session = try pgzx.spi.connect();
+    defer pgzx.spi.finish();
+    var plan = try session.prepare(struct { last: i32 },
+        "SELECT generate_series(1, $1)");
+    errdefer plan.close() catch {};
+    var cursor = try plan.cursor(.{ .last = stop }, .{ .read_only = true });
+    errdefer cursor.close() catch {};
+    var total: i64 = 0;
+    while (true) {
+        var rows = try cursor.fetch(128);
+        defer rows.deinit();
+        if (!rows.next()) break;
+        total += try rows.get(i32, 1);
+        while (rows.next()) total += try rows.get(i32, 1);
+    }
+    try cursor.close();
+    try plan.close();
+    return total;
+}
+```
+
+Fetch a positive count. Each batch owns its tuple table, and `limit` on the cursor bounds the total across batches. Closing the portal in SQL invalidates the handle: `fetch` returns `error.SPIClosed`, and neither `close` nor `finish` will close a replacement cursor with the same name. Close rows, cursor and plan in that order before `finish()`. Do not copy owning handles or use them from another session. Propagate `PGErrorStack` immediately: only PostgreSQL transaction recovery permits more commands after a backend error.
 
 ### Testing your extension
 
@@ -152,7 +363,7 @@ pgzx provides two types of automatic tests: pg_regress tests and unit tests. The
 zig build pg_regress
 ```
 
-Under the hood, this calls the `pg_regress` tool from the Postgres build.
+Under the hood, this calls the `pg_regress` tool from the Postgres build. Relative fixture and output paths are resolved from the directory containing the project's `build.zig`, even when you invoke Zig from a subdirectory.
 
 For unit tests, we would like to run tests in a Postgres instance, so that the unit tests compile in the same environment as the tested code, and so that the tests can call Postgres APIs. In order to do this, pgzx registers a custom `run_tests` function via the Function manager. This function can be called from SQL (`SELECT run_tests();`) and it will run the unit tests.
 
@@ -178,51 +389,75 @@ Note that you can only call the `pgzx.testing.registerTests` function once per e
 }
 ```
 
-To run the unit tests, provided that you are using our sample `build.zig`, you can run:
+To run pgzx's unit and regression tests, use `./ci/run.sh` after selecting and preparing the local PostgreSQL installation. The script starts a temporary PostgreSQL instance reachable only through its private Unix socket. To use the root `zig build unit` target directly, pass `-Dtest-socket` with the socket directory of a disposable instance:
 
 ```sh
-zig build unit -p $PG_HOME
+zig build unit -p "$PG_HOME" -Dtest-socket="$PGHOST"
 ```
 
-Behind the scenes, this builds the extension with the `testfn` build option set to `true`, deploys it in the Postgres instance, and then calls `SELECT run_tests();` to run the tests.
+The target installs the test extension, calls `SELECT run_tests();`, and runs the SQL regressions in a dedicated database that `pg_regress` recreates. Do not point it at a shared PostgreSQL instance. To include the libpq tests for asynchronous commands, cancellation and reconnection in a manual run, start the disposable postmaster with `PGZX_TEST_DISPOSABLE=1` in its environment and create a `pgzx_reset_wait` fixture database. For shared state tests, run `zig build install-unit -p "$PG_HOME"` before starting the server and preload `pgzx_unit` via `shared_preload_libraries`. `./ci/run.sh` prepares all of these fixtures automatically.
 
 ## Status/Roadmap
 
 pgzx is currently under heavy development by the [Xata](https://xata.io) team. If you want to try Zig for writing PostgreSQL extensions, it is easier with pgzx than without, but expect breaking changes and potential instability. If you need help, join us on the [Xata discord](https://xata.io/discord).
 
+The project supports Zig 0.17.1 on Linux. PostgreSQL version support:
+
+- PostgreSQL 14 — end of upstream support; not supported by pgzx.
+- [x] PostgreSQL 15 — supported.
+- [x] PostgreSQL 16 — supported.
+- [x] PostgreSQL 17 — supported.
+- [x] PostgreSQL 18 — supported; default Nix development shell.
+- [x] PostgreSQL 19 — supported.
+
+`pgzx.lwlock` exposes the system locks available in the selected server headers. For example, `pgzx.lwlock.AddinShmemInit()` returns `*pg.LWLock`. Use `@hasDecl(pgzx.lwlock, "ShmemIndex")` for version-dependent locks: `ShmemIndex` is absent on PG19. `WaitEventExtension` remains an alias of `WaitEventCustom` on PG17–19.
+
+Call `pgzx.shmem.registerSharedState(State, &state)` during shared preload with a persistent pointer slot (`var state: *State = undefined;` at module scope). The address can be selected at runtime. Registering the same slot again is harmless; a different slot for the same type raises a PostgreSQL error.
+
+On PostgreSQL 19, omit `HTab.Options.segment_size` and `dir`: PostgreSQL now chooses the internal hash layout, and pgzx rejects those options with `UnsupportedHashLayout`. For shared hash tables, `initShmem` uses `max_size` as the capacity; a separate `init_size` only applies on PostgreSQL 15–18.
+
+To reserve space for a default-layout shared table on PostgreSQL 15–19, use `pg.hash_estimate_size(max_size, @sizeOf(Table.Entry))`. On PostgreSQL 15–18, `try options.getSharedSize()` counts only the header and directory, not the entries. It now returns `error.InvalidHashDirectory` for missing, variable, nonpositive or oversized directories. Set `dir.init_size` and `dir.max_dsize` to the same positive value for a fixed directory.
+
 * Utilities
-  * [ ] Postgres versions (compile and test)
-    * [ ] Postgres 14
-    * [x] Postgres 15
-    * [x] Postgres 16
-    * [x] Postgres 17
-    * [x] Postgres 18
-    * CI runs the full test suite on Postgres 15–18; the default Nix development shell uses Postgres 18.
   * [x] Logging
   * [x] Error handling
   * [x] Memory context allocators
-  * [x] Function manager
+  * [x] Function manager (raw ABI and legacy converters)
   * [x] Background worker process
   * [x] LWLocks
   * [x] Signals and interrupts
   * [x] String formatting
-  * [ ] Shared memory
-  * [ ] SPI
-  * Postgres data structures wrappers:
-    * Array based list (List)
+  * [x] SPI query execution and result scanning
+  * [x] Test creating and attaching to a shared hash table from separate PostgreSQL 19 backends
+  * PostgreSQL data structure wrappers:
+    * Array-based list (`List`)
         * [x] Pointer list
-        * [ ] int list
-        * [ ] oid list
-        * ...
-    * [ ] Single list
-    * [ ] Double list
+        * [x] Integer list (`IntList`)
+        * [x] OID list (`OidList`)
+    * [x] Singly linked list
+    * [x] Doubly linked list
     * [x] Hash tables
+* [Typed SQL API](#function-manager)
+  * [x] Shared `sql.describe` and `sql.signature` metadata, checked `sql.function` exports, typed NULL/domain guards and SQL NULL via `?T`
+  * [x] Scalar `boolean`, signed integers, floats, `text`, `oid`, `name`, `"char"`, `cstring`, `bytea`, `uuid`, JSONB/numeric, temporal, interval and network values
+  * [x] [Named enums, composites and custom base codecs](#named-values-composites-and-custom-codecs), including exact catalog identity and ownership checks
+  * [x] [Multidimensional arrays](#native-values-and-arrays) with lower bounds and nullable elements
+  * [x] [Opt-in target-object generated extension SQL](#opt-in-generated-extension-sql), catalog-collision guards and an external consumer fixture
+  * [x] [Materialized set-returning functions, ordinary aggregates and row/statement triggers](#sets-aggregates-and-triggers)
+  * [x] [SPI sessions](#spi-queries-and-ownership), caller-owned results, row-scoped borrowed reads, mixed scalar rows and session-scoped prepared queries/cursors
+  * [x] Preserve PostgreSQL errors and SQLSTATE across Zig cleanup
+  * [x] Compile a standalone extension and reject unsupported signatures in CI
+* Future server callback work
+  * [ ] ValuePerCall SRFs, parallel and moving aggregates, event triggers and transition tables
+* Future SPI work
+  * [ ] Saved plans plus bidirectional and holdable cursors
 * Development environment
-  * [ ] Download and vendor Postgres source code
-  * [x] Compile example extensions against the Postgres source code
-  * [x] Build target to run Postgres regression tests
-  * [x] Run unit tests in the Postgres environment
-  * [ ] Provide a standard way to test extensions from separate repos
+  * [x] Repeat the [PostgreSQL source build](#postgres-debug-build) from a pinned release tag (`REL_18_4`) and run a test extension on both installations.
+  * [x] Compile example extensions against PostgreSQL server headers
+  * [x] Run unit and SQL regression tests against an isolated PostgreSQL instance
+  * [x] Run `./test.sh` in the standalone starter template to build and install the extension, run SQL regressions against a disposable PostgreSQL instance, and clean up on success or failure.
+* Documentation
+  * [x] Regenerate the [API reference](#docs) with Zig 0.17.1 and PostgreSQL 19 headers.
 * Packaging
   * [x] Add support for Zig packaging
 
@@ -259,6 +494,7 @@ $ nix develop .#pg15
 $ nix develop .#pg16
 $ nix develop .#pg17
 $ nix develop .#pg18
+$ nix develop .#pg19
 ```
 
 Each shell relocates its selected version into `out/<major>` when you run `pglocal`; `pguse <major>` switches `out/default` between already-relocated installations.
@@ -327,10 +563,19 @@ INFO:  Target char len: 1
 (1 row)
 ```
 
-The sample extension also supports pg_regress bases testing:
+For a split PostgreSQL installation, where `pg_config --pkglibdir` is outside the installation prefix, set the module destination explicitly when deploying:
+
+```sh
+pg_home=$(dirname -- "$(pg_config --bindir)")
+zig build -p "$pg_home" --prefix-lib-dir "$(pg_config --pkglibdir)"
+```
+
+With a separate staging prefix, Zig keeps the modules under that prefix's `lib/` by default. When a `Project` registers both `installExtensionLib()` and `installExtensionDir()`, both steps check the module destination before copying files. For an independent SQL-only target, use `proj.pgbuild.addInstallExtensionDir("extension")` instead.
+
+Run the sample extension's `pg_regress` tests only on a disposable server: `pg_regress` recreates its test database. Set `PGHOST` to the private socket directory and use the same installation prefix as the unit tests so the normal library replaces the test build:
 
 ```
-$ zig build pg_regress --verbose
+$ zig build -p "$PG_HOME" pg_regress --verbose
 # using postmaster on Unix socket, port 5432
 ok 1         - char_count_test                            10 ms
 1..1
@@ -394,18 +639,26 @@ Select the `debug` shell to start a shell with required development tools:
 nix develop '.#debug'
 ```
 
-The `pgbuild` script will fetch the Postgres sources and build a local debug build that you can use for development, testing, and debugging:
+For a repeatable debug build, pin a release tag instead of following a moving branch. Start from the repository root in the debug shell:
 
-```
-$ pgbuild
+```sh
+mkdir -p "$PWD/out"
+work=$(mktemp -d "$PWD/out/pg18.XXXXXXXX")
+WORKDIR="$work" pgbuild --branch REL_18_4
+git -C "$work/postgresql_src" rev-parse HEAD
+"$work/local/bin/pg_config" --version
 ```
 
-This will checkout Postgres into the `out/postgresql_src` directory. The build files will be stored in `out/postgresql_src/build`. We use [meson](https://mesonbuild.com/) and [Ninja](https://ninja-build.org/) to build Postgres. Ninja speeds up the compilation by parallelizing compilation tasks as much as possible. Compilation via Ninja also emits a `compile_commands.json` file that you can use with your editors LSP to improve navigating the Postgres source code if you wish to do so.
+Expect commit `f5cc81719e6da4cbdb1f797c48b693e91018153a` and `PostgreSQL 18.4`. To use an existing Git mirror, add `--repo /path/to/postgres` to `pgbuild`. Two clean builds from this tag each ran `char_count_zig` on a fresh server. This verifies the source revision and procedure, not byte-identical binaries: build paths and toolchain settings can differ.
+
+For this custom work directory, build extensions with `PG_CONFIG="$work/local/bin/pg_config" zig build -p "$work/local"` from the extension directory. A full `pgbuild` refuses a nonempty source directory and stops at the first failed stage. Use the same `WORKDIR` with `pgbuild configure`, `pgbuild build` or `pgbuild install` for intentional incremental work.
+
+Without a `WORKDIR` override, `pgbuild` uses `out/postgresql_src` for sources and `out/postgresql_src/build` for the [Meson](https://mesonbuild.com/) and [Ninja](https://ninja-build.org/) build, including the `compile_commands.json` file for your editor.
 
 Optionally symlink the `compile_commands.json` file:
 
 ```
-$ ln -s ./out/postgresql_src/build/compile_commands.json ./out/postgresql_src/compile_commands.json
+$ ln -s build/compile_commands.json out/postgresql_src/compile_commands.json
 ```
 
 The local build will be installed in `out/local`. To switch to the local Postgres build and ensure that your extension builds against it use:
@@ -424,21 +677,21 @@ To debug Zig build scripts or the standard library all you need is the original 
 
 ```
 $ zig version
-0.16.0
+0.17.1
 ```
 
 You can clone and checkout the matching release with the `ziglocal` helper:
 
 ```
-$ ziglocal clone --branch 0.16.0
+$ ziglocal clone --branch 0.17.1
 ```
 
-This command clones the `0.16.0` release into the `./out/zig` directory.
+This command clones the `0.17.1` release into the `./out/zig` directory.
 
 Now when building the test extensions you can use the `--zig-lib-dir` CLI flag to tell the compiler to use an alternative library:
 
 ```
-$ zig build unit -p $PG_HOME --zig-lib-dir $PRJ_ROOT/out/zig/lib
+$ zig build install-unit -p "$PG_HOME" --zig-lib-dir "$PRJ_ROOT/out/zig/lib"
 ```
 
 The zig compiler will now use the local checkout to build the `build.zig` file and your project.
@@ -458,13 +711,13 @@ To debug the exact version used by the project, first confirm the pinned release
 
 ```
 $ zig version
-0.16.0
+0.17.1
 ```
 
 Then checkout and compile that release:
 
 ```
-$ ziglocal --branch 0.16.0
+$ ziglocal --branch 0.17.1
 ```
 
 This step will take a while. You will find the compiler and library of your local debug build in the `out/zig/build/stage3` directory.
@@ -473,9 +726,9 @@ This step will take a while. You will find the compiler and library of your loca
 
 ### Which Zig version do you support?
 
-The project supports Zig 0.16.0. The compiler, build system, and standard library evolve together, so using another Zig version is likely to fail.
+The project supports Zig 0.17.1. The compiler, build system, and standard library evolve together, so using another Zig version is likely to fail.
 
-The Nix development shell obtains Zig 0.16.0 from [zig-overlay](https://github.com/mitchellh/zig-overlay), with the exact overlay revision recorded in `flake.lock`. We recommend using the project development shell when building or testing the examples.
+The Nix development shell obtains Zig 0.17.1 from [zig-overlay](https://github.com/mitchellh/zig-overlay), with the exact overlay revision recorded in `flake.lock`. We recommend using the project development shell when building or testing the examples.
 
 If you do not want to install Nix locally, build and run the provided development container with `./dev/docker/build.sh` and `./dev/docker/run.sh`.
 

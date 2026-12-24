@@ -13,7 +13,7 @@ pub fn build(b: *std.Build) void {
 
     const steps = .{
         .docs = b.step("docs", "Generate documentation"),
-        .serve_docs = b.step("serve_docs", "Docs HTTP server http://localhost:8080/#docs.pgzx"),
+        .serve_docs = b.step("serve_docs", "Docs HTTP server http://127.0.0.1:8080/#docs"),
 
         // Unit tests installer target
         // Optionally build and install the extension, so we can hook up with t a debugger and run tests manually.
@@ -59,16 +59,19 @@ pub fn build(b: *std.Build) void {
             .cwd_relative = "/usr/include/x86_64-linux-gnu",
         });
 
-        const module = translate_c.createModule();
+        const module = translate_c.addModule("pgzx_pgsys");
 
         // Internal C headers
         module.addIncludePath(b.path("./src/pgzx/c/include/"));
         addNixSystemIncludePaths(b, module);
 
-        // libpq support
+        // Native C wrappers, propagated with the bindings to downstream modules.
         module.addCSourceFiles(.{
             .files = &[_][]const u8{
                 "./src/pgzx/c/libpqsrv.c",
+                "./src/pgzx/c/tuple.c",
+                "./src/pgzx/c/network.c",
+                "./src/pgzx/c/named.c",
             },
             .flags = &[_][]const u8{
                 "-I", pgbuild.getIncludeDir(),
@@ -92,10 +95,16 @@ pub fn build(b: *std.Build) void {
         const tool_module = b.createModule(.{
             .root_source_file = b.path("./tools/gennodetags/main.zig"),
             .target = b.graph.host,
+            // Reflected externs (e.g. MainLWLockArray) would otherwise appear as
+            // unresolved references in the host tool's debug info, not its code.
+            .strip = true,
             .link_libc = true,
         });
-        tool_module.addIncludePath(.{ .cwd_relative = pgbuild.getIncludeServerDir() });
-        tool_module.addIncludePath(.{ .cwd_relative = pgbuild.getIncludeDir() });
+        // The generator only reflects on declarations, not the PostgreSQL libraries.
+        tool_module.addImport("pgzx_pgsys", b.createModule(.{
+            .root_source_file = pgzx_pgsys.root_source_file,
+            .target = b.graph.host,
+        }));
 
         const tool = b.addExecutable(.{
             .name = "gennodetags",
@@ -105,6 +114,7 @@ pub fn build(b: *std.Build) void {
         const tool_step = b.addRunArtifact(tool);
         break :blk tool_step.addOutputFileArg("nodetags.zig");
     };
+    b.addNamedLazyPath("gen_node_tags", node_tags_src);
 
     // pgzx: main project module.
     // This module re-exports pgzx_pgsys, other generated modules, and utility functions.
@@ -127,35 +137,23 @@ pub fn build(b: *std.Build) void {
 
     // docs step
     {
-        // Internal target to build the docs from the document. The generated
-        // documentation is installed in the <prefix>/share/pgzx/doc folder.
+        // Install generated docs under the chosen prefix, leaving the checked-in site alone.
         const obj = b.addObject(.{
             .name = "docs",
             .root_module = pgzx,
         });
+        const generated_docs = obj.getEmittedDocs();
         const install_docs = b.addInstallDirectory(.{
-            .source_dir = obj.getEmittedDocs(),
+            .source_dir = generated_docs,
             .install_dir = .prefix,
             .install_subdir = "share/pgzx/docs",
         });
         steps.docs.dependOn(&install_docs.step);
 
-        const del_docs = b.addSystemCommand(&[_][]const u8{
-            "rm", "-fr", "./docs",
+        const serve_docs = b.addSystemCommand(&.{
+            "python3", "-m", "http.server", "8080", "--bind", "127.0.0.1", "--directory",
         });
-        const copy_docs = b.addSystemCommand(&[_][]const u8{
-            "cp", "-fr", "./zig-out/share/pgzx/docs", ".",
-        });
-
-        copy_docs.step.dependOn(&del_docs.step);
-        copy_docs.step.dependOn(&install_docs.step);
-        steps.docs.dependOn(&copy_docs.step);
-
-        // Use python to serve the docs via http.
-        const serve_docs = b.addSystemCommand(&[_][]const u8{
-            "python3", "-m", "http.server", "8080", "--directory", "./docs",
-        });
-        serve_docs.step.dependOn(&copy_docs.step);
+        serve_docs.addDirectoryArg(generated_docs);
         steps.serve_docs.dependOn(&serve_docs.step);
     }
 
@@ -185,30 +183,36 @@ pub fn build(b: *std.Build) void {
             },
         });
 
-        steps.install_unit.dependOn(&tests.step);
+        steps.install_unit.dependOn(tests.step);
 
         break :blk tests;
     };
 
-    // Unit test runner
-    {
-        const psql_run_tests = pgbuild.addRunTests(.{
-            .name = "pgzx_unit",
-            .db_user = "postgres",
-            .db_port = 5432,
-        });
+    // Do not run pg_regress against libpq's default server: it recreates its test database.
+    const test_socket = b.option([]const u8, "test-socket", "Private PostgreSQL Unix socket directory for unit tests") orelse "";
+    if (!std.fs.path.isAbsolute(test_socket) or std.mem.findScalar(u8, test_socket, ',') != null) {
+        steps.unit.dependOn(&b.addFail("unit requires -Dtest-socket=<private PostgreSQL socket directory>; ci/run.sh creates one").step);
+        return;
+    }
 
-        psql_run_tests.step.dependOn(&test_ext.step);
-        steps.unit.dependOn(&psql_run_tests.step);
-
-        const regress = pgbuild.addRegress(.{
-            .db_user = "postgres",
-            .db_port = 5432,
-            .root_dir = "src/testing",
-            .scripts = &.{ "fmgr", "guc" },
-        });
-        regress.step.dependOn(&test_ext.step);
-        steps.unit.dependOn(&regress.step);
+    const psql_run_tests = pgbuild.addRunTests(.{
+        .name = "pgzx_unit",
+        .db_user = "postgres",
+        .db_host = test_socket,
+        .db_name = "postgres",
+    });
+    const regress = pgbuild.addRegress(.{
+        .db_user = "postgres",
+        .db_host = test_socket,
+        .db_name = "pgzx_regression",
+        .root_dir = "src/testing",
+        .scripts = &.{ "fmgr", "guc" },
+    });
+    for ([_]*std.Build.Step.Run{ psql_run_tests, regress }) |runner| {
+        runner.removeEnvironmentVariable("PGHOSTADDR");
+        runner.removeEnvironmentVariable("PGSERVICE");
+        runner.step.dependOn(test_ext.step);
+        steps.unit.dependOn(&runner.step);
     }
 }
 

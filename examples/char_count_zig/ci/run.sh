@@ -12,17 +12,17 @@ build() {
 
 create_extension() {
 	echo "Create extension $EXTENSION_NAME"
-	psql -U postgres -c "CREATE EXTENSION IF NOT EXISTS $EXTENSION_NAME"
+	psql -X -U postgres -c "CREATE EXTENSION IF NOT EXISTS $EXTENSION_NAME"
 }
 
 extension_drop() {
 	echo "Drop extension $EXTENSION_NAME"
-	psql -U postgres -c "DROP EXTENSION IF EXISTS $EXTENSION_NAME"
+	psql -X -U postgres -c "DROP EXTENSION IF EXISTS $EXTENSION_NAME"
 }
 
 regression_tests() {
 	echo "Run regression tests: $EXTENSION_NAME"
-	zig build pg_regress --verbose || return 1
+	zig build -p "$PG_HOME" pg_regress --verbose || return 1
 }
 
 unit_tests() {

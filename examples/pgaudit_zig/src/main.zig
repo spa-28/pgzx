@@ -110,12 +110,14 @@ fn executorStartHook(queryDesc: [*c]pg.QueryDesc, eflags: c_int) !void {
 
     const event = try allocator.create(AuditEvent);
     event.* = .{
-        .command = @enumFromInt(queryDesc.*.operation),
+        .command = @fromBackingInt(@intCast(queryDesc.*.operation)),
         .commandText = commandText,
         .memctx = memctx,
     };
 
     var audit_list = try getAuditList();
+    // Start and finish can both raise PostgreSQL errors before the event is popped.
+    try memctx.registerAllocResetCallback(event, pgaudit_zig_MemoryContextCallback);
     try audit_list.append(global_memctx.allocator(), event);
 
     if (prev_ExecutorStart_hook) |hook| {
@@ -128,25 +130,28 @@ fn executorStartHook(queryDesc: [*c]pg.QueryDesc, eflags: c_int) !void {
     // reading queryDesc.*.estate.*.es_query_cxt needs to happen *after* calling the standard hook.
     // However, we need the event in the list before calling the standard hook, because it calls the CheckPerms hook.
     event.queryContext = queryDesc.*.estate.*.es_query_cxt;
-    try memctx.registerAllocResetCallback(
-        queryDesc.*.estate.*.es_query_cxt,
-        pgaudit_zig_MemoryContextCallback,
-    );
+    pg.MemoryContextSetParent(memctx.context(), event.queryContext.?);
 }
 
 fn pgaudit_zig_ExecutorStart_hook(queryDesc: [*c]pg.QueryDesc, eflags: c_int) callconv(.c) void {
     std.log.debug("pgaudit_zig: ExecutorStart_hook\n", .{});
 
-    executorStartHook(queryDesc, eflags) catch |err| {
-        std.log.err("pgaudit_zig: failed to call executorStartHook: {}\n", .{err});
-    };
+    executorStartHook(queryDesc, eflags) catch |err| pgzx.elog.throwAsPostgresError(@src(), err);
 }
 
-fn executorCheckPermsHook(rangeTables: [*c]pg.List, violation: bool) error{ OutOfMemory, EventNotFound, PGErrorStack }!bool {
-    _ = violation;
+fn executorCheckPermsHook(rangeTables: [*c]pg.List, rtePermInfos: [*c]pg.List, violation: bool) error{ OutOfMemory, PGErrorStack }!bool {
+    if (prev_ExecutorCheckPerms_hook) |hook| {
+        const allowed = if (pg.PG_VERSION_NUM >= 160000)
+            hook(rangeTables, rtePermInfos, violation)
+        else
+            hook(rangeTables, violation);
+        if (!allowed) return false;
+    }
 
-    const list = try getAuditList();
-    const event = list.getLast();
+    // COPY also checks permissions outside ExecutorStart, even with an open cursor.
+    const list = audit_events_list orelse return true;
+    const event = list.getLastOrNull() orelse return true;
+    if (event.queryContext != null) return true;
     var allocator = event.memctx.allocator();
 
     var relList = std.ArrayList(RelEntry).empty;
@@ -186,35 +191,28 @@ fn executorCheckPermsHook(rangeTables: [*c]pg.List, violation: bool) error{ OutO
     return true;
 }
 
-fn executorCheckPermsHookImpl(rangeTables: [*c]pg.List, violation: bool) bool {
-    return executorCheckPermsHook(rangeTables, violation) catch |err| {
-        // Forward reported errors to the postgres error stack.
-        pgzx.elog.throwAsPostgresError(@src(), err);
-        unreachable;
-    };
-}
-
 // ExecutorCheckPerms_hook gained the rtePermInfos argument in PG16.
 pub fn pgaudit_zig_ExecutorCheckPerms_hook(rangeTables: [*c]pg.List, rtePermInfos: [*c]pg.List, violation: bool) callconv(.c) bool {
     std.log.debug("pgaudit_zig: ExecutorCheckPerms_hook\n", .{});
-    _ = rtePermInfos;
-
-    return executorCheckPermsHookImpl(rangeTables, violation);
+    return executorCheckPermsHook(rangeTables, rtePermInfos, violation) catch |err| pgzx.elog.throwAsPostgresError(@src(), err);
 }
 
 pub fn pgaudit_zig_ExecutorCheckPerms_hook_pg15(rangeTables: [*c]pg.List, violation: bool) callconv(.c) bool {
-    std.log.debug("pgaudit_zig: ExecutorCheckPerms_hook\n", .{});
-
-    return executorCheckPermsHookImpl(rangeTables, violation);
+    return pgaudit_zig_ExecutorCheckPerms_hook(rangeTables, null, violation);
 }
 
 fn pgaudit_zig_ExecutorFinish_hook(queryDesc: [*c]pg.QueryDesc) callconv(.c) void {
     std.log.debug("pgaudit_zig: ExecutorFinish_hook\n", .{});
 
-    const queryContext = queryDesc.*.estate.*.es_query_cxt;
+    // Finish can run nested queries via AFTER triggers. Look up our event afterwards.
+    if (prev_ExecutorFinish_hook) |hook| {
+        hook(queryDesc);
+    } else {
+        pg.standard_ExecutorFinish(queryDesc);
+    }
 
-    const audit_list = getAuditList() catch |e| pgzx.elog.throwAsPostgresError(@src(), e);
-    const event = popEvent(audit_list, queryContext) catch |err| {
+    const audit_list = if (audit_events_list) |*list| list else return;
+    const event = popEvent(audit_list, queryDesc.*.estate.*.es_query_cxt) catch |err| {
         pgzx.elog.Log(@src(), "pgaudit_zig: failed to pop event from audit_events_list: {}\n", .{err});
         return;
     };
@@ -249,21 +247,19 @@ fn freeEvent(event: *AuditEvent) void {
     memctx.deinit();
 }
 
-fn pgaudit_zig_MemoryContextCallback(memctx: pg.MemoryContext) void {
-    std.log.debug("pgaudit_zig: MemoryContextCallback\n", .{});
-
-    const list = getAuditList() catch return;
-    const event = popEvent(list, memctx) catch |err| {
-        if (err == error.EventNotFound) {
-            return;
-        }
-        std.log.err("pgaudit_zig: failed to pop event in MemoryContextCallback: {}\n", .{err});
-        return;
-    };
-    freeEvent(event);
+fn pgaudit_zig_MemoryContextCallback(event: *AuditEvent) void {
+    // The event's own context is already being destroyed. Only unlink the event.
+    const list = &audit_events_list.?;
+    if (std.mem.findScalar(*AuditEvent, list.items, event)) |idx| {
+        _ = list.swapRemove(idx);
+    }
 }
 
-fn eventToJSON(event: *AuditEvent, writer: *std.Io.Writer) !void {
+fn eventToJSON(event: *AuditEvent) !std.Io.Writer.Allocating {
+    // Keep the JSON buffer in the event's context, not the caller's current context.
+    var json: std.Io.Writer.Allocating = .init(event.memctx.allocator());
+    errdefer json.deinit();
+    const writer = &json.writer;
     _ = try writer.write("{\"operation\": ");
     try std.json.Stringify.encodeJsonString(@tagName(event.command), .{}, writer);
 
@@ -293,21 +289,15 @@ fn eventToJSON(event: *AuditEvent, writer: *std.Io.Writer) !void {
         try std.json.Stringify.encodeJsonString(event.commandText, .{}, writer);
     }
     _ = try writer.write("}");
+    return json;
 }
 
 fn logAuditEvent(event: *AuditEvent) !void {
     std.log.debug("pgaudit_zig: logAuditEvent\n", .{});
 
-    var string = std.ArrayList(u8).empty;
-    defer string.deinit(pgzx.mem.PGCurrentContextAllocator);
-    var str_writer: std.Io.Writer.Allocating = .fromArrayList(pgzx.mem.PGCurrentContextAllocator, &string);
-    defer str_writer.deinit();
-
-    try eventToJSON(event, &str_writer.writer);
-    try str_writer.writer.flush();
-    string = str_writer.toArrayList();
-
-    std.log.debug("pgaudit_zig: logAuditEvent: {s}\n", .{string.items});
+    var json = try eventToJSON(event);
+    defer json.deinit();
+    std.log.debug("pgaudit_zig: logAuditEvent: {s}\n", .{json.written()});
 }
 
 const Tests = struct {
@@ -340,31 +330,98 @@ const Tests = struct {
         try std.testing.expectEqual(0, list.items.len);
     }
 
-    // Test for eventToJSON function.
+    pub fn testFinishWithoutAuditEvent() !void {
+        const saved = prev_ExecutorFinish_hook;
+        defer prev_ExecutorFinish_hook = saved;
+        prev_ExecutorFinish_hook = struct {
+            fn finish(desc: [*c]pg.QueryDesc) callconv(.c) void {
+                desc.*.estate.*.es_processed += 1;
+            }
+        }.finish;
+
+        var estate = std.mem.zeroes(pg.EState);
+        estate.es_query_cxt = pg.CurrentMemoryContext;
+        var desc = std.mem.zeroes(pg.QueryDesc);
+        desc.estate = &estate;
+        pg.ExecutorFinish(&desc);
+        try std.testing.expectEqual(1, estate.es_processed);
+    }
+
+    pub fn testCheckPermsWithoutAuditEvent() !void {
+        const Previous = struct {
+            var tables = std.mem.zeroes(pg.List);
+            var infos = std.mem.zeroes(pg.List);
+            var calls: usize = 0;
+
+            fn check(ranges: [*c]pg.List, perms: [*c]pg.List, violation: bool) callconv(.c) bool {
+                calls += 1;
+                return ranges == &tables and perms == &infos and !violation;
+            }
+
+            fn check15(ranges: [*c]pg.List, violation: bool) callconv(.c) bool {
+                return check(ranges, &infos, violation);
+            }
+        };
+        const saved = prev_ExecutorCheckPerms_hook;
+        defer prev_ExecutorCheckPerms_hook = saved;
+        Previous.calls = 0;
+        prev_ExecutorCheckPerms_hook = if (pg.PG_VERSION_NUM >= 160000) Previous.check else Previous.check15;
+
+        for ([_]bool{ true, false }) |violation| {
+            const allowed = if (pg.PG_VERSION_NUM >= 160000)
+                pg.ExecutorCheckPerms_hook.?(&Previous.tables, &Previous.infos, violation)
+            else
+                pg.ExecutorCheckPerms_hook.?(&Previous.tables, violation);
+            try std.testing.expectEqual(!violation, allowed);
+        }
+        try std.testing.expectEqual(2, Previous.calls);
+    }
+
+    pub fn testAfterInsertTrigger() !void {
+        const disposable = pg.getenv("PGZX_TEST_DISPOSABLE");
+        if (disposable == null or !std.mem.eql(u8, std.mem.span(disposable), "1")) return error.SkipZigTest;
+
+        const session = try pgzx.spi.connect();
+        defer pgzx.spi.finish();
+        const events = try getAuditList();
+        const before = events.items.len;
+        // The first trigger fails in a subtransaction. The next must run exactly once.
+        _ = try pgzx.spi.exec(
+            \\CREATE TEMP TABLE audit_test (n int CHECK (n <> 0)) ON COMMIT DROP;
+            \\CREATE FUNCTION pg_temp.mark_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+            \\BEGIN INSERT INTO audit_test VALUES (NEW.n + 1); RETURN NULL; END $$;
+            \\CREATE TRIGGER mark AFTER INSERT ON audit_test FOR EACH ROW
+            \\  WHEN (NEW.n < 2) EXECUTE FUNCTION pg_temp.mark_insert();
+            \\DO $$ BEGIN INSERT INTO audit_test VALUES (-1);
+            \\EXCEPTION WHEN check_violation THEN NULL; END $$;
+            \\INSERT INTO audit_test VALUES (1);
+        , .{});
+        var rows = try session.query("SELECT n FROM audit_test WHERE n = 2", .{});
+        defer rows.deinit();
+        try std.testing.expect(rows.next());
+        try std.testing.expect(!rows.next());
+        try std.testing.expectEqual(before, events.items.len);
+    }
+
     pub fn testEventToJSON() !void {
         var memctx = try pgzx.mem.createAllocSetContext("pgaudit_zig_tests_context", .{ .parent = pg.CurrentMemoryContext });
         defer memctx.deinit();
-        const allocator = memctx.allocator();
+        var scratch = try pgzx.mem.createTempAllocSet("pgaudit_zig_tests_scratch", .{ .parent = memctx.context() });
+        defer scratch.deinit();
 
+        const statement = "select 'a long audit message that grows the JSON buffer " ++
+            "without depending on which PostgreSQL memory context is active'";
         var event = AuditEvent{
             .command = Commands.CMD_SELECT,
-            .commandText = "select test()",
+            .commandText = statement,
             .memctx = memctx,
         };
+        var json = try eventToJSON(&event);
+        defer json.deinit();
 
-        var string = std.ArrayList(u8).empty;
-        defer string.deinit(allocator);
-        var str_writer: std.Io.Writer.Allocating = .fromArrayList(allocator, &string);
-        defer str_writer.deinit();
-
-        try eventToJSON(&event, &str_writer.writer);
-        try str_writer.writer.flush();
-        string = str_writer.toArrayList();
-
-        const expected =
-            \\{"operation": "CMD_SELECT", "commandText": "select test()"}
-        ;
-        try std.testing.expectEqualSlices(u8, expected, string.items);
+        const expected = "{\"operation\": \"CMD_SELECT\", \"commandText\": \"" ++ statement ++ "\"}";
+        try std.testing.expectEqualSlices(u8, expected, json.written());
+        try std.testing.expectEqual(memctx.context(), pg.GetMemoryChunkContext(@constCast(json.written().ptr)));
     }
 };
 

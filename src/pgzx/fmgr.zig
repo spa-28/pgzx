@@ -83,17 +83,17 @@ pub inline fn PG_FUNCTION_V1(comptime name: []const u8, comptime callback: anyty
 
 pub inline fn PG_EXPORT(comptime mod: type) void {
     const decls = switch (@typeInfo(mod)) {
-        .@"struct" => |s| s.decls,
+        .@"struct" => |s| s.decl_names,
         else => @compileError("PG_EXPORT requires a struct"),
     };
 
-    inline for (decls) |decl| {
-        const value = @field(mod, decl.name);
+    inline for (decls) |name| {
+        const value = @field(mod, name);
         const ft = @typeInfo(@TypeOf(value));
-        if (ft != .@"fn" or ft.@"fn".is_generic or ft.@"fn".is_var_args) {
+        if (ft != .@"fn" or ft.@"fn".is_generic or ft.@"fn".attrs.varargs) {
             continue;
         }
-        PG_FUNCTION_V1(decl.name, value);
+        PG_FUNCTION_V1(name, value);
     }
 }
 
@@ -109,6 +109,23 @@ inline fn genFnCall(comptime f: anytype) type {
 pub const Arg = args.Arg;
 pub const ArgType = args.ArgType;
 
+fn resultOid(flinfo: [*c]pg.FmgrInfo) pg.Oid {
+    if (flinfo == null) return pg.InvalidOid;
+    // Like get_call_expr_argtype, only inspect call expressions. For type I/O
+    // fn_expr can describe the enclosing coercion or even be a JsonReturning.
+    if (flinfo.*.fn_expr != null) switch (flinfo.*.fn_expr.*.type) {
+        pg.T_FuncExpr,
+        pg.T_OpExpr,
+        pg.T_DistinctExpr,
+        pg.T_ScalarArrayOpExpr,
+        pg.T_NullIfExpr,
+        pg.T_WindowFunc,
+        => return pg.get_fn_expr_rettype(flinfo),
+        else => {},
+    };
+    return if (flinfo.*.fn_oid != pg.InvalidOid) pg.get_func_rettype(flinfo.*.fn_oid) else pg.InvalidOid;
+}
+
 pub inline fn pgCall(
     comptime src: std.builtin.SourceLocation,
     comptime impl: anytype,
@@ -119,8 +136,8 @@ pub inline fn pgCall(
 
     var callArgs: funcArgType = undefined;
     comptime var info_idx = 0;
-    inline for (std.meta.fields(@TypeOf(callArgs)), 0..) |field, i| {
-        const arg = ArgType(field.type);
+    inline for (0..callArgs.len) |i| {
+        const arg = ArgType(@TypeOf(callArgs[i]));
         callArgs[i] = arg.read(fcinfo, info_idx) catch |e| elog.throwAsPostgresError(src, e);
         if (arg.consumesArgument()) {
             info_idx += 1;
@@ -132,9 +149,11 @@ pub inline fn pgCall(
         else => @call(.no_suspend, impl, callArgs),
     };
 
-    const result_conv = datum.findConv(@TypeOf(value));
-    const return_oid = pg.get_fn_expr_rettype(fcinfo.*.flinfo);
-    const nullable_datum = result_conv.toNullableDatumWithOID(value, return_oid) catch |e| elog.throwAsPostgresError(src, e);
+    const result_conv = comptime datum.findConv(@TypeOf(value));
+    const nullable_datum = (if (comptime datum.needsOid(@TypeOf(value), .to))
+        result_conv.toNullableDatumWithOID(value, resultOid(fcinfo.*.flinfo))
+    else
+        result_conv.toNullableDatum(value)) catch |e| elog.throwAsPostgresError(src, e);
     if (nullable_datum.isnull) {
         fcinfo.*.isnull = true;
         return 0;

@@ -3,7 +3,6 @@ const std = @import("std");
 const pg = @import("pgzx_pgsys");
 
 const elog = @import("elog.zig");
-const mem = @import("mem.zig");
 const collections = @import("collections.zig");
 
 pub const DefElem = pg.DefElem;
@@ -112,24 +111,7 @@ pub const OptionList = struct {
     }
 
     pub fn findClosestMatch(self: *const OptionList, def: *const DefElem, context: pg.Oid) ?*const Option {
-        var match_state: pg.ClosestMatchState = undefined;
-        pg.initClosestMatch(&match_state, def.defname, 4);
-
-        var has_valid_option = false;
-        for (self.elems) |opt| {
-            if (opt.context == context) {
-                has_valid_option = true;
-                pg.updateClosestMatch(&match_state, opt.keyword.ptr);
-            }
-        }
-
-        if (has_valid_option) {
-            const match = pg.getClosestMatch(&match_state);
-            if (match != null) {
-                return self.findOptionByName(std.mem.span(match), context);
-            }
-        }
-        return null;
+        return MultiOptionList.init(&.{self.*}).findClosestMatch(def, context);
     }
 };
 
@@ -151,7 +133,7 @@ pub const MultiOptionList = struct {
     }
 
     pub fn findOption(self: *const MultiOptionList, def: *const DefElem, context: pg.Oid) ?*const Option {
-        self.findOptionByName(std.mem.span(def.defname), context);
+        return self.findOptionByName(std.mem.span(def.defname), context);
     }
 
     pub fn findAndValidateOption(self: *const MultiOptionList, def: *const DefElem, context: pg.Oid) ?*const Option {
@@ -165,26 +147,18 @@ pub const MultiOptionList = struct {
     }
 
     pub fn findClosestMatch(self: *const MultiOptionList, def: *const DefElem, context: pg.Oid) ?*const Option {
+        // PG15 can still reject unknown options, but has no spelling suggestions.
+        if (comptime !@hasDecl(pg, "ClosestMatchState")) return null;
         var match_state: pg.ClosestMatchState = undefined;
         pg.initClosestMatch(&match_state, def.defname, 4);
-
-        var has_valid_option = false;
         for (self.lists) |list| {
             for (list.elems) |opt| {
-                if (opt.context == context) {
-                    has_valid_option = true;
-                    pg.updateClosestMatch(&match_state, opt.keyword.ptr);
-                }
+                if (opt.context == context) pg.updateClosestMatch(&match_state, opt.keyword.ptr);
             }
         }
-
-        if (has_valid_option) {
-            const match = pg.getClosestMatch(&match_state);
-            if (match != null) {
-                return self.findOptionByName(std.mem.span(match), context);
-            }
-        }
-        return null;
+        const match = pg.getClosestMatch(&match_state);
+        if (match == null) return null;
+        return self.findOptionByName(std.mem.span(match), context);
     }
 };
 
@@ -197,7 +171,7 @@ pub fn findOption(list: []Option, def: *const DefElem, context: pg.Oid) ?*const 
 }
 
 pub fn findAndValidateOption(list: []Option, def: *DefElem, context: pg.Oid) bool {
-    return OptionList.init(list).findAndValidateOption(def, context);
+    return OptionList.init(list).findAndValidateOption(def, context) != null;
 }
 
 pub fn listFindOption(list: ?*pg.List, name: []const u8) ?*const DefElem {
@@ -221,20 +195,15 @@ pub fn validateOptions(list: anytype, options: ?*pg.List, context: pg.Oid) void 
 }
 
 pub fn errorUnknownOption(list: anytype, def: *const DefElem, context: pg.Oid) void {
-    var errctx = mem.getErrorContextThrowOOM();
-    const err_alloc = errctx.allocator();
-
-    var hint: [:0]const u8 = "There are no valid options in this context.";
-    const match = list.findClosestMatch(def, context);
-    if (match) |m| {
-        hint = std.fmt.allocPrintSentinel(err_alloc, "did you mean \"{s}\"?", .{m.keyword}, 0) catch unreachable();
-    }
-
-    elog.ereport(@src(), .Error, .{
+    const report = .{
         elog.errcode(pg.ERRCODE_INVALID_PARAMETER_VALUE),
         elog.errmsg("invalid option \"{s}\"", .{def.defname}),
-        elog.errhint("{s}", .{hint}),
-    });
+    };
+    if (list.findClosestMatch(def, context)) |match| {
+        elog.ereport(@src(), .Error, report ++ .{elog.errhint("did you mean \"{s}\"?", .{match.keyword})});
+    } else {
+        elog.ereport(@src(), .Error, report);
+    }
     unreachable;
 }
 

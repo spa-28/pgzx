@@ -218,7 +218,7 @@ In Postgres, it's possible to register a callback for when the memory context is
     );
 ```
 
-For short-lived formatting, `logAuditEvent` uses the current PostgreSQL memory context and Zig 0.16's allocating writer:
+For short-lived formatting, `logAuditEvent` uses the current PostgreSQL memory context and Zig's allocating writer:
 
 ```zig
     var string = std.ArrayList(u8).empty;
