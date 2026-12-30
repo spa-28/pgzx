@@ -1,3 +1,4 @@
+// Modified by the spa-28/pgzx maintainers from xataio/pgzx.
 const std = @import("std");
 const pg = @import("pgzx_pgsys");
 
@@ -61,6 +62,7 @@ fn readArg(comptime T: type, fcinfo: pg.FunctionCallInfo, argNum: u32) !readArgT
     }
     const converter = comptime datum.findConv(T);
     const ndatum = try mustGetArgNullable(fcinfo, argNum);
+    if (comptime !datum.needsOid(T, .from)) return converter.fromNullableDatum(ndatum);
     const oid = try err.wrap(pg.get_fn_expr_argtype, .{ fcinfo.*.flinfo, @as(c_int, @intCast(argNum)) });
     return converter.fromNullableDatumWithOID(ndatum, oid);
 }

@@ -1,8 +1,9 @@
+# Modified by the spa-28/pgzx maintainers from xataio/pgzx.
 {
   description = "Description for the project";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
 
     parts.url = "github:hercules-ci/flake-parts";
 
@@ -11,7 +12,7 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     zls = {
-      url = "github:zigtools/zls/0.16.0";
+      url = "github:zigtools/zls/0.17.0";
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
@@ -27,10 +28,10 @@
     ...
   }: let
     lib = nixpkgs.lib;
-    zig-stable = "0.16.0";
+    zig-stable = "0.17.1";
 
-    postgresVersions = ["15" "16" "17" "18"];
-    defaultPostgresVersion = lib.last postgresVersions;
+    postgresVersions = ["15" "16" "17" "18" "19"];
+    defaultPostgresVersion = "18";
     mkPostgres = pkgs: version: let
       postgresql = builtins.getAttr "postgresql_${version}_jit" pkgs;
     in

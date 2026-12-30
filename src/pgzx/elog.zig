@@ -1,3 +1,4 @@
+// Modified by the spa-28/pgzx maintainers from xataio/pgzx.
 const std = @import("std");
 
 const pg = @import("pgzx_pgsys");
@@ -61,6 +62,11 @@ pub inline fn ereportNoJump(src: SourceLocation, level: Level, opts: anytype) er
     try ereportDomainNoJump(src, level, null, opts);
 }
 
+/// Whether PostgreSQL can save an error into an ErrorSaveContext instead of raising ERROR.
+pub const supports_soft_errors = @hasDecl(pg, "ErrorSaveContext") and
+    @hasDecl(pg, "errsave_start") and @hasDecl(pg, "errsave_finish");
+
+/// Report a soft error when supported and given an ErrorSaveContext; otherwise raise ERROR.
 pub inline fn errsave(src: SourceLocation, context: ?*pg.Node, opts: anytype) void {
     errsaveDomain(src, context, null, opts);
 }
@@ -118,7 +124,7 @@ pub inline fn errsaveDomainValueNoJump(src: SourceLocation, context: ?*pg.Node, 
 }
 
 pub inline fn errstart(level: Level, domain: ?[:0]const u8) bool {
-    return pg.errstart(@intFromEnum(level), if (domain) |d| d.ptr else null);
+    return pg.errstart(@backingInt(level), if (domain) |d| d.ptr else null);
 }
 
 /// Finalize the current error report and raise a Postgres error if the error level is `ERROR`.
@@ -130,10 +136,12 @@ pub inline fn errfinish(src: SourceLocation, kargs: struct { allow_longjmp: bool
 }
 
 pub inline fn errsave_start(context: ?*pg.Node, domain: ?[:0]const u8) bool {
+    if (comptime !supports_soft_errors) return errstart(.Error, domain);
     return pg.errsave_start(context, if (domain) |d| d.ptr else null);
 }
 
 pub inline fn errsave_finish(src: SourceLocation, context: ?*pg.Node, kargs: struct { allow_longjmp: bool }) err.ElogIndicator!void {
+    if (comptime !supports_soft_errors) return errfinish(src, .{ .allow_longjmp = kargs.allow_longjmp });
     if (kargs.allow_longjmp) {
         return pg.errsave_finish(context, src.file, @as(c_int, @intCast(src.line)), src.fn_name);
     }
@@ -152,17 +160,19 @@ pub inline fn errcode(comptime sqlerrcode: c_int) OptErrCode {
     return OptErrCode{ .code = sqlerrcode };
 }
 
+fn formatMessage(comptime fmt: []const u8, args: anytype) [:0]const u8 {
+    // The report is already open. Keep its severity and SQLSTATE even if
+    // formatting fails, without trying to allocate another message.
+    var memctx = mem.getErrorContext();
+    return std.fmt.allocPrintSentinel(memctx.allocator(), fmt, args, 0) catch "could not format log message";
+}
+
 fn FmtMessage(comptime msgtype: anytype, comptime fmt: []const u8, comptime Args: type) type {
     return struct {
         args: Args,
 
         pub inline fn call(self: @This()) void {
-            var memctx = mem.getErrorContextThrowOOM();
-
-            //@compileLog("FmtMessage:", fmt, self.args);
-
-            const msg = std.fmt.allocPrintSentinel(memctx.allocator(), fmt, self.args, 0) catch unreachable();
-            _ = msgtype(msg.ptr);
+            _ = msgtype("%s", formatMessage(fmt, self.args).ptr);
         }
     };
 }
@@ -241,7 +251,7 @@ pub const OptField = struct {
     value: [:0]const u8,
 
     pub inline fn call(self: OptField) void {
-        _ = pg.err_generic_string(@intFromEnum(self.field), self.value);
+        _ = pg.err_generic_string(@backingInt(self.field), self.value);
     }
 };
 
@@ -275,6 +285,7 @@ const _self = @import("elog.zig");
 pub const api = struct {
     pub const Field = _self.Field;
     pub const Level = _self.Level;
+    pub const supports_soft_errors = _self.supports_soft_errors;
     pub const OptField = _self.OptField;
     pub const OptHideContext = _self.OptHideContext;
     pub const OptHideStatement = _self.OptHideStatement;
@@ -368,7 +379,7 @@ pub fn logFn(
     const scope_prefix = @tagName(scope) ++ " ";
     const prefix = "Internal [" ++ comptime level.asText() ++ "] " ++ scope_prefix;
 
-    if (!api.errstart(@enumFromInt(options.postgresLogFnLeven), null)) {
+    if (!api.errstart(@fromBackingInt(@intCast(options.postgresLogFnLeven)), null)) {
         return;
     }
     api.errcode(pg.ERRCODE_INTERNAL_ERROR).call();
@@ -526,7 +537,7 @@ pub fn Error(src: SourceLocation, comptime fmt: []const u8, args: anytype) error
         sendElog(src, pg.ERROR, fmt, args);
         unreachable;
     } else {
-        return error.PGErrorStack;
+        return errctx.errorValue();
     }
 }
 
@@ -541,7 +552,7 @@ pub fn ErrorWithCause(src: SourceLocation, cause: anyerror, comptime fmt: []cons
         sendElogWithCause(src, pg.ERROR, cause, fmt, args);
         unreachable;
     } else {
-        return error.PGErrorStack;
+        return errctx.errorValue();
     }
 }
 
@@ -586,7 +597,7 @@ pub fn emitIfPGError(e: anyerror) bool {
 }
 
 fn sendElog(src: SourceLocation, comptime level: c_int, comptime fmt: []const u8, args: anytype) void {
-    api.ereport(src, @enumFromInt(level), .{
+    api.ereport(src, @fromBackingInt(@intCast(level)), .{
         api.errmsg(fmt, args),
     });
 }
@@ -597,21 +608,11 @@ fn sendElogWithCause(src: SourceLocation, comptime level: c_int, cause: anyerror
         return;
     }
 
-    if (!api.errstart(@enumFromInt(level), null)) {
+    if (!api.errstart(@fromBackingInt(@intCast(level)), null)) {
         return;
     }
 
-    const err_name = @errorName(cause);
-
-    var memctx = mem.getErrorContextThrowOOM();
-    var buf = std.ArrayList(u8).initCapacity(memctx.allocator(), fmt.len + err_name.len + 20) catch unreachable;
-    const allocator = memctx.allocator();
-    buf.print(allocator, fmt, args) catch unreachable;
-    buf.appendSlice(allocator, ": ") catch unreachable;
-    buf.appendSlice(allocator, err_name) catch unreachable;
-    buf.append(allocator, 0) catch unreachable;
-
-    _ = pg.errmsg("%s", buf.items[0 .. buf.items.len - 1 :0].ptr);
+    _ = pg.errmsg("%s: %s", formatMessage(fmt, args).ptr, @errorName(cause).ptr);
 
     api.errfinish(src, .{ .allow_longjmp = true }) catch unreachable;
 }
@@ -667,26 +668,69 @@ pub const TestSuite_Elog = struct {
         try std.testing.expectEqualStrings("expected Error helper", std.mem.span(error_data.*.message));
     }
 
+    pub fn testMessageAllocationFailure() !void {
+        // Allocating writers report allocation failure as WriteFailed. Simulate
+        // that result without allocating a large buffer or exhausting the server.
+        const Failed = struct {
+            pub fn format(_: @This(), _: *std.Io.Writer) std.Io.Writer.Error!void {
+                return error.WriteFailed;
+            }
+        };
+        try std.testing.expectError(error.PGErrorStack, ereportNoJump(@src(), .Error, .{
+            errcode(pg.ERRCODE_INVALID_PARAMETER_VALUE),
+            errmsg("{f}", .{Failed{}}),
+        }));
+        const report = copyAndFlushTestErrorData();
+        defer pg.FreeErrorData(report);
+        try std.testing.expectEqual(pg.ERROR, report.*.elevel);
+        try std.testing.expectEqual(pg.ERRCODE_INVALID_PARAMETER_VALUE, report.*.sqlerrcode);
+        try std.testing.expectEqualStrings("could not format log message", std.mem.span(report.*.message));
+
+        const caught = ErrorWithCause(@src(), error.TestError, "{f}", .{Failed{}});
+        const with_cause = copyAndFlushTestErrorData();
+        defer pg.FreeErrorData(with_cause);
+        try std.testing.expectEqual(error.PGErrorStack, caught);
+        try std.testing.expectEqual(pg.ERROR, with_cause.*.elevel);
+        try std.testing.expectEqual(pg.ERRCODE_INTERNAL_ERROR, with_cause.*.sqlerrcode);
+        try std.testing.expectEqualStrings("could not format log message: TestError", std.mem.span(with_cause.*.message));
+    }
+
+    pub fn testErrsaveWithoutContext() !void {
+        errsaveNoJump(@src(), null, .{
+            errcode(pg.ERRCODE_INVALID_TEXT_REPRESENTATION),
+            errmsg("bad pattern: {s}", .{"a%%b"}),
+        }) catch |caught| {
+            const error_data = copyAndFlushTestErrorData();
+            if (error_data == null) return error.MissingErrorData;
+            defer pg.FreeErrorData(error_data);
+
+            try std.testing.expectEqual(error.PGErrorStack, caught);
+            try std.testing.expectEqual(pg.ERRCODE_INVALID_TEXT_REPRESENTATION, error_data.*.sqlerrcode);
+            try std.testing.expectEqualStrings("bad pattern: a%%b", std.mem.span(error_data.*.message));
+            return;
+        };
+        return error.ExpectedPostgresError;
+    }
+
     pub fn testErrsaveSoftError() !void {
-        if (comptime pg.PG_VERSION_NUM >= 160000) {
-            var save = std.mem.zeroInit(pg.ErrorSaveContext, .{
-                .type = @as(pg.NodeTag, @intCast(pg.T_ErrorSaveContext)),
-                .details_wanted = true,
-            });
+        if (comptime !supports_soft_errors) return error.SkipZigTest;
+        var save = std.mem.zeroInit(pg.ErrorSaveContext, .{
+            .type = @as(pg.NodeTag, @intCast(pg.T_ErrorSaveContext)),
+            .details_wanted = true,
+        });
 
-            errsave(@src(), @ptrCast(&save), .{
-                errcode(pg.ERRCODE_INVALID_TEXT_REPRESENTATION),
-                errmsg("expected soft error", .{}),
-                errdetail("expected soft detail", .{}),
-            });
+        errsave(@src(), @ptrCast(&save), .{
+            errcode(pg.ERRCODE_INVALID_TEXT_REPRESENTATION),
+            errmsg("expected soft error", .{}),
+            errdetail("expected soft detail", .{}),
+        });
 
-            try std.testing.expect(save.error_occurred);
-            if (save.error_data == null) return error.MissingErrorData;
-            defer pg.FreeErrorData(save.error_data);
+        try std.testing.expect(save.error_occurred);
+        if (save.error_data == null) return error.MissingErrorData;
+        defer pg.FreeErrorData(save.error_data);
 
-            try std.testing.expectEqual(pg.ERRCODE_INVALID_TEXT_REPRESENTATION, save.error_data.*.sqlerrcode);
-            try std.testing.expectEqualStrings("expected soft error", std.mem.span(save.error_data.*.message));
-            try std.testing.expectEqualStrings("expected soft detail", std.mem.span(save.error_data.*.detail));
-        }
+        try std.testing.expectEqual(pg.ERRCODE_INVALID_TEXT_REPRESENTATION, save.error_data.*.sqlerrcode);
+        try std.testing.expectEqualStrings("expected soft error", std.mem.span(save.error_data.*.message));
+        try std.testing.expectEqualStrings("expected soft detail", std.mem.span(save.error_data.*.detail));
     }
 };

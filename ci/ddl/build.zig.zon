@@ -1,0 +1,7 @@
+.{
+    .name = .ddl_fixture,
+    .fingerprint = 0xfd5efc16f6a4d045,
+    .version = "1.0.0",
+    .dependencies = .{ .pgzx = .{ .path = "../pgzx" } },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "extension" },
+}

@@ -1,3 +1,4 @@
+// Modified by the spa-28/pgzx maintainers from xataio/pgzx.
 //! Postgres intrusive singly linked list support.
 
 const std = @import("std");

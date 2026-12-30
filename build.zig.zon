@@ -1,9 +1,15 @@
+// Modified by the spa-28/pgzx maintainers from xataio/pgzx.
 .{
     .name = .pgzx,
-    .fingerprint = 0x8cedca5730bac13e,
-    .version = "0.1.0",
+    .version = "0.4.0",
+    // Independent package identity for the spa-28/pgzx fork.
+    .fingerprint = 0x8cedca57ddc91f62, // Changing this has security and trust implications.
+    .minimum_zig_version = "0.17.1",
     .paths = .{
         "build.zig",
+        "build.zig.zon",
+        "LICENSE",
+        "README.md",
         "src",
         "tools/gennodetags/main.zig",
     },

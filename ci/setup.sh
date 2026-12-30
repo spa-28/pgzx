@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Modified by the spa-28/pgzx maintainers from xataio/pgzx.
 
 set -e
 set -x
@@ -12,4 +13,3 @@ fi
 
 pglocal
 pguse "$PGZX_POSTGRES_VERSION"
-pginit

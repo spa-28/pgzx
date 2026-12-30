@@ -1,0 +1,4 @@
+default_version = '1.0'
+relocatable = true
+requires = 'plpgsql'
+module_pathname = '$libdir/demo'
