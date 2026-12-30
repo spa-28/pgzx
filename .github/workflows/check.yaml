@@ -51,6 +51,8 @@ jobs:
         run: nix develop ".#pg${{ matrix.postgres }}" --command -- true
       - name: Create local PostgreSQL installation
         run: nix develop ".#pg${{ matrix.postgres }}" --command -- ./ci/setup.sh
+      - name: Build the starter from a shared Zig package cache
+        run: nix develop ".#pg${{ matrix.postgres }}" --command -- bash ci/test-package.sh
       - name: Verify typed SQL declarations from a standalone extension
         run: |
           nix develop ".#pg${{ matrix.postgres }}" --command -- \

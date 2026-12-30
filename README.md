@@ -3,16 +3,17 @@
 </div>
 
 <p align="center">
-  <a href="https://github.com/xataio/pgzx/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-green" alt="License - Apache 2.0"></a>&nbsp;
-  <a href="https://github.com/xataio/pgzx/actions?query=branch%3Amain"><img src="https://github.com/xataio/pgzx/actions/workflows/check.yaml/badge.svg" alt="CI Build"></a> &nbsp;
-  <a href="https://xata.io/discord"><img src="https://img.shields.io/discord/996791218879086662?label=Discord" alt="Discord"></a> &nbsp;
-  <a href="https://twitter.com/xata"><img src="https://img.shields.io/twitter/follow/xata?style=flat" alt="X (formerly Twitter) Follow" /> </a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-green" alt="License - Apache 2.0"></a>&nbsp;
+  <a href="https://github.com/spa-28/pgzx/actions/workflows/check.yaml?query=branch%3Amain"><img src="https://github.com/spa-28/pgzx/actions/workflows/check.yaml/badge.svg?branch=main" alt="CI Build"></a> &nbsp;
+  <a href="CHANGELOG.md">Changelog</a>
 </p>
 
 
 # pgzx - Create Postgres Extensions with Zig!
 
 `pgzx` is a library for developing PostgreSQL extensions written in Zig. It provides a set of utilities (e.g. error handling, memory allocators, wrappers) as well as a development environment that simplifies integrating with the Postgres code base.
+
+[spa-28/pgzx](https://github.com/spa-28/pgzx) is an independently maintained fork of [xataio/pgzx](https://github.com/xataio/pgzx). This README has been modified for the fork. Releases from this repository are not upstream Xata releases.
 
 ## Why Zig?
 
@@ -39,25 +40,36 @@ The [checked-in API reference](docs/) was generated with Zig 0.17.1 and PostgreS
 
 To browse the current source, run `zig build serve_docs` in the development shell and open [the local API reference](http://127.0.0.1:8080/#docs). Use the `pg19` shell for PostgreSQL 19 bindings. `zig build docs` writes to `zig-out/share/pgzx/docs` without changing the checked-in snapshot.
 
-We recommend checking the examples in the section above to understand how to use pgzx. The next sections contain a high-level walkthrough of the most important utilities and how they relate to the Postgres internals.
+Start with [a new extension](#getting-started), [migrate an existing extension](#migration-guide), or [choose an SPI plan or cursor](#choosing-an-spi-plan-or-cursor). For supported versions, see [Status/Roadmap](#statusroadmap).
 
 ### Getting Started
 
-This project uses [Nix flakes](https://nixos.wiki/wiki/Flakes) to manage build dependencies and provide a development shell. We provide a template for you to initialize a new Zig based Postgres extension project which allows you to reuse some of the utilities we're using.
+Use **Zig 0.17.1** and the development headers and `pg_config` for the PostgreSQL major version that will load the extension (15–19).
 
-Before getting started we would recommend you familiarize yourself with the projects setup first. To do so, please start with the [Contributing](#contributing) section.   
+#### Add pgzx to a Zig project
 
-We will create a new project folder for our new extension and initialize the folder using the projects template:
+Use a [published Git tag](https://github.com/spa-28/pgzx/tags) from this fork. The examples below use `v0.4.0` and require that tag to exist. For an unreleased checkout, use the [local dependency instructions](nix/templates/init/README.md#using-a-local-pgzx-checkout) instead.
 
+If `build.zig.zon` already contains a `.pgzx` dependency, remove that entry first. In particular, Zig 0.17.1 can replace the starter's URL without adding the missing hash. From your project root, run:
+
+```sh
+zig fetch --save 'git+https://github.com/spa-28/pgzx.git#v0.4.0'
+zig build --fetch
 ```
-$ mkdir my_extension
-$ cd my_extension
-$ nix flake init -t github:spa-28/pgzx
+
+Zig resolves the tag to a commit and saves the URL and package hash in `build.zig.zon`. Commit that file, not `zig-pkg/` or `.zig-cache/`. See the [starter build script](nix/templates/init/build.zig) for how to import `pgzx` and build an extension. No separate release archive or manual hash calculation is needed.
+
+#### Start a new extension with Nix
+
+The [Nix flake](https://nixos.wiki/wiki/Flakes) provides a development shell and a starter extension that exports `hello()`:
+
+```sh
+mkdir my_extension
+cd my_extension
+nix flake init -t github:spa-28/pgzx/v0.4.0
 ```
 
-This step will create a working extension named 'my_extension'. The extension exports a hello world function named `hello()`.
-
-The templates [README.md](./nix/templates/init/README.md) file already contains instructions on how to enter the development shell, build, and test the extension. You can follow the instructions and verify that your setup is functioning. Do not forget to use `pgstop` before quitting the development shell.
+The template defaults to `main`. For a release, set the `pgzx` input URL in the generated `flake.nix` to `github:spa-28/pgzx/v0.4.0`, enter `nix develop`, then replace the starter's `.pgzx` dependency [as above](#add-pgzx-to-a-zig-project). Run `./test.sh` to test against a disposable database. See the [starter README](nix/templates/init/README.md) for development with a local checkout or `main`.
 
 The development shell declares a few environment variables used by the project (see [devshell.nix](./devshell.nix)):
 - `PRJ_ROOT`: folder of the current project. If not set some shell scripts will
@@ -67,6 +79,41 @@ path prefix used by `make install`. When using the development shell we will rel
 
 
 Next we want to rename the project to match our extension name. To do so, update the file names in the `extension` folder, and replace `my_extension` with your project name in the `README.md`, `build.zig`, `build.zig.zon`, and extensions SQL file.
+
+### Migration guide
+
+If you are upgrading from `v0.3.0` or the Zig 0.16 development branch, rebuild each extension with **Zig 0.17.1** against the headers of the PostgreSQL major version that will load it (15–19). The [starter instructions](nix/templates/init/README.md) explain how to keep the Zig dependency and Nix input on the same revision. The PG19 reference does not change the default PG18 shell.
+
+Starting with `0.4.0`, this fork has its own Zig package fingerprint. [Refresh the dependency](#add-pgzx-to-a-zig-project) rather than reusing the old hash. Keep the Nix input and Zig dependency on the same revision.
+
+#### Move queries onto the SPI session
+
+`spi.connect()` and `spi.connectNonAtomic()` now return a `Session` instead of `void`. Replace `try spi.connect()` with `const s = try spi.connect()` and call `s.query`, `s.queryTyped` or `s.convProcessed` instead of the corresponding free functions. `spi.exec` and `spi.finish` remain module functions. If you only need `exec`, explicitly discard the session with `_ = try spi.connect()`.
+
+```zig
+fn answer() !i32 {
+    const s = try pgzx.spi.connect();
+    defer pgzx.spi.finish();
+    var rows = try s.queryTyped(i32, "SELECT 42::integer", .{});
+    defer rows.deinit();
+    return (try rows.next()) orelse error.NoRows;
+}
+```
+
+Use `rows.get(T, column)` instead of calling `spi.convBinValue` directly. Advance the iterator first and use one-based columns. Release the result before finishing its session. See [SPI queries and ownership](#spi-queries-and-ownership) for borrowed values, copies and SQL NULL.
+
+#### Check statement text and server-specific code
+
+- An embedded NUL in SQL text no longer silently truncates a statement. SPI returns `error.InvalidSqlText`; the libpq client (`pgzx.pq.Conn.exec`, `execParams`, `sendQuery` and `sendQueryParams`) returns `error.SendFailed`. Check both error sets if you wrap both APIs. Send binary data as a parameter, not as part of the SQL text.
+- System locks are generated from the selected server headers. Guard version-specific names with `@hasDecl`; `ShmemIndex` is absent on PG19. On PG15–18, use `try options.getSharedSize()` for a fixed hash directory. On PG19 omit `segment_size` and `dir`. For a full default-layout reservation on any supported version, see [shared hash sizing](#statusroadmap).
+
+#### If you used the development SQL API
+
+These changes concern early adopters of `pgzx.sql`, not extensions that only use the raw FMGR interface.
+
+- High-level callback symbols must be C identifiers. Rename exports using `Pg_magic_func`, `_PG_*` or `pg_finfo_*` and update any handwritten `AS` clauses. Keep real module initialization hooks separate from SQL callbacks.
+- If you inspect `Item.calls` on a declaration returned by `sql.ddl`, replace `call.trigger` with `call.result_kind == .trigger`. Handle `.event_trigger` separately from `.normal` and `.trigger`. Trigger functions have no ordinary output descriptors.
+- `call.inputs` and `call.outputs` now contain tagged `NativeType` values, not bare descriptors. Check `input == .sql` before reading `input.sql.nullable`, for example. The `.internal` case represents PostgreSQL-managed aggregate state, not a scalar value. Code that only uses `ddl.register` and `ddl.render` does not need to unpack these fields.
 
 ### Logging and error handling
 
@@ -465,7 +512,34 @@ comptime {
 }
 ```
 
-For handwritten SQL, declare those three support functions and an aggregate with `COMBINEFUNC`. For generated SQL, put `sql.ddl.parallelAggregate("my_sum", parts, .{ .parallel = .safe })` in `items` registered by `ddl.register` instead of direct registration, not both.
+After installing the library above as `$libdir/my_extension`, run this in a disposable database. All three functions accept NULL, so leave them non-`STRICT`. Omitting `INITCOND` keeps the result NULL for empty and all-NULL inputs.
+
+```sql
+BEGIN;
+CREATE SCHEMA pgzx_sum_example;
+SET LOCAL search_path = pgzx_sum_example, pg_catalog;
+
+CREATE FUNCTION my_sum_step(bigint, integer) RETURNS bigint
+    AS '$libdir/my_extension', 'my_sum_step' LANGUAGE C IMMUTABLE PARALLEL SAFE;
+CREATE FUNCTION my_sum_combine(bigint, bigint) RETURNS bigint
+    AS '$libdir/my_extension', 'my_sum_combine' LANGUAGE C IMMUTABLE PARALLEL SAFE;
+CREATE FUNCTION my_sum_final(bigint) RETURNS bigint
+    AS '$libdir/my_extension', 'my_sum_final' LANGUAGE C IMMUTABLE PARALLEL SAFE;
+CREATE AGGREGATE my_sum(integer) (
+    SFUNC = my_sum_step,
+    STYPE = bigint,
+    COMBINEFUNC = my_sum_combine,
+    FINALFUNC = my_sum_final,
+    PARALLEL = SAFE
+);
+
+SELECT my_sum(x) FROM (VALUES (7), (NULL), (35)) AS numbers(x); -- 42
+SELECT my_sum(NULL::integer);                                 -- NULL
+SELECT my_sum(1) WHERE false;                                 -- NULL
+ROLLBACK;
+```
+
+This checks the result, not the planner's choice of workers. For generated SQL, put `sql.ddl.parallelAggregate("my_sum", parts, .{ .parallel = .safe })` in `items` registered by `ddl.register` instead of direct registration, not both.
 
 Parallel aggregates default to `UNSAFE`. Set `PARALLEL = SAFE` explicitly only after the operation is safe in workers: check every callback and any SQL it executes through SPI for parallel safety. Avoid writes, temporary-table access and dependencies on leader-local state. `INITCOND`, when used for a SQL-state aggregate, must be neutral for both `step` and `combine`, because PostgreSQL also combines partial states.
 
@@ -610,6 +684,21 @@ Columns are **one-based**: use `rows.get(i32, 1)` for an `int4` first column, no
 `rows.get` copies reference-backed values into the session's captured caller context. The returned text above survives both `rows.deinit()` and this `finish()`, **not** a later reset or deletion of that caller context. Choose a caller context that outlives the returned data; a child session's caller may itself be an outer SPI frame. `rows.getBorrowed` returns row-scoped views that must not escape the current row: they expire at the next `next()` call (including EOF) or `deinit()`. Keep the `Rows` value in place after borrowing. Detoasting may allocate, so borrowed reads do not promise zero allocations. These are materialized SPI results, not cursor streaming.
 
 SPI statement text must not contain an embedded NUL. Queries, `spi.exec`, prepared statements and held cursor declarations return `error.InvalidSqlText` rather than executing the prefix before that byte. Bind binary data as `bytea` instead.
+
+#### Choosing an SPI plan or cursor
+
+Keep a **plan** to run a query again with new parameters. Keep a **holdable cursor** to resume the same result at its current position after a successful commit. Neither can move to another backend.
+
+| Needed behavior | Open or retain | Cursor and navigation | What survives `spi.finish()`? |
+|---|---|---|---|
+| [Forward batches](#prepared-statements-and-cursors) | `p = try s.prepare(Params, sql)`; `p.cursor(params, options)` | `Cursor.fetch(count)` | Nothing; the `Plan` and cursor are session-local |
+| [Reuse a forward plan](#saved-spi-plans) | `saved = try p.keep()`; `saved.cursor(s, params, options)` | `Cursor.fetch(count)` | `SavedPlan` only, not its cursor |
+| [Navigate in both directions](#scrollable-spi-cursors) | `p = try s.prepareScroll(Params, sql)`; `p.cursor(params, options)` | `ScrollCursor.fetch(direction)` and `move(direction)` | Nothing; the `ScrollPlan` and cursor are session-local |
+| Reuse a scroll plan | `saved = try p.keep()` on a `ScrollPlan`; `saved.cursor(s, params, options)` | `ScrollCursor.fetch(direction)` and `move(direction)` | `SavedScrollPlan` only, not its cursor |
+| [Resume forward reads](#holdable-spi-cursors) | `s.openHold(Params, sql, params)` | `HoldCursor.fetch(s, count)` | The portal and position, including across commit |
+| Resume bidirectional reads | `s.openHoldScroll(Params, sql, params)` | `HoldScrollCursor.fetch(s, direction)` and `move(s, direction)` | The portal and position, including across commit |
+
+Every `fetch` returns a session-local `Rows` batch. Deinitialize it before `spi.finish()`, even for a held cursor. `keep()` consumes the local plan. Close saved plans with `try saved.close()` and held cursors with `try cursor.close(s)` in a current ordinary session. Transition-table sessions allow local plans and cursors only.
 
 #### Prepared statements and cursors
 
@@ -881,7 +970,7 @@ The manual run works without `PGZX_TEST_DISPOSABLE`. To also exercise catalog ch
 
 ## Status/Roadmap
 
-pgzx is currently under heavy development by the [Xata](https://xata.io) team. If you want to try Zig for writing PostgreSQL extensions, it is easier with pgzx than without, but expect breaking changes and potential instability. If you need help, join us on the [Xata discord](https://xata.io/discord).
+Expect breaking changes before 1.0. See the [migration guide](#migration-guide) when upgrading an existing extension.
 
 The project supports Zig 0.17.1 on Linux. PostgreSQL version support:
 
@@ -947,13 +1036,15 @@ To reserve space for a default-layout shared table on PostgreSQL 15–19, use `p
 * Documentation
   * [x] Regenerate the [API reference](#docs) with Zig 0.17.1 and PostgreSQL 19 headers.
 * Packaging
-  * [x] Add support for Zig packaging
+  * [x] Support [native Zig package installation](#add-pgzx-to-a-zig-project) and verify that a second project can build the starter from the shared cache without downloading pgzx again.
 
 
 
 ## Contributing
 
-### Develpment shell and local installation
+Maintainers: see [Merging and releasing pgzx](RELEASING.md) for the package, CI and tag checks.
+
+### Development shell and local installation
 
 We use Nix to provide a local development shell.
 This ensures that we have a stable environment with all dependencies available
@@ -1258,15 +1349,13 @@ You can run `dirname $(pg_config --bindir)` from your shell to find the installa
 
 ## License
 
-This project is licensed under the Apache License 2.0 - see the [LICENSE](LICENSE) file for details.
+pgzx is licensed under the [Apache License 2.0](LICENSE). The checked-in API reference includes Zig standard library sources under the [Zig MIT license](docs/LICENSE-Zig) and translated server headers covered by the [PostgreSQL license](docs/COPYRIGHT-PostgreSQL).
 
 ## Support
 
-If you have any questions, encounter issues, or need assistance, open an issue in this repository or join our [Discord](https://xata.io/discord), and our community will be happy to help.
+For questions or bugs specific to this fork, [open an issue in spa-28/pgzx](https://github.com/spa-28/pgzx/issues). Please include the pgzx revision, `zig version` and `pg_config --version`.
 
-
-<br>
-<p align="right">Made with :heart: by <a href="https://xata.io">Xata 🦋</a></p>
+Original pgzx project by [Xata](https://xata.io).
 
 
 [docs_Log]: https://xataio.github.io/pgzx/#A;pgzx:elog.Log
