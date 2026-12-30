@@ -2,7 +2,7 @@
 
 This changelog covers the independently maintained [spa-28/pgzx](https://github.com/spa-28/pgzx) fork. The baseline for its first release is [v0.3.0](https://github.com/xataio/pgzx/tree/v0.3.0) from [xataio/pgzx](https://github.com/xataio/pgzx).
 
-## 0.4.0 — Unreleased
+## 0.4.0 — 2026-12-30
 
 **Rebuild extensions with Zig 0.17.1 and the headers of the PostgreSQL major version that will load them.** This release targets Linux and PostgreSQL 15–19. The default Nix development shell uses PostgreSQL 18; the checked-in [API reference](docs/) uses PostgreSQL 19 headers.
 
