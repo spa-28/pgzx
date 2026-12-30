@@ -172,18 +172,18 @@ pub fn describe(comptime T: type) ?Descriptor {
     return null;
 }
 
-/// Only custom encoders can run extension code while a result is being formed.
+/// Custom decoders and encoders can run extension code, including DDL.
 /// Include nested fields without adding catalog lookups to ordinary rows.
-pub fn hasCustomEncoder(comptime T: type) bool {
+pub fn hasCustomCodec(comptime T: type) bool {
     const Base = if (@typeInfo(T) == .optional) @typeInfo(T).optional.child else T;
     if (describe(Base)) |d| return switch (d.kind) {
         .custom => true,
-        .array => hasCustomEncoder(Base.Element),
-        .named_composite => hasCustomEncoder(Base.RowType),
+        .array => hasCustomCodec(Base.Element),
+        .named_composite => hasCustomCodec(Base.RowType),
         else => false,
     };
     for (@typeInfo(Base).@"struct".field_types) |Field| {
-        if (hasCustomEncoder(Field)) return true;
+        if (hasCustomCodec(Field)) return true;
     }
     return false;
 }

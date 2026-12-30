@@ -1,3 +1,4 @@
+// Modified by the spa-28/pgzx maintainers from xataio/pgzx.
 const pgzx = @import("pgzx.zig");
 const fmgr_tests = @import("testing/fmgr.zig");
 const sql_tests = @import("testing/sql_api.zig");
@@ -6,6 +7,9 @@ const pg19_shmem = @import("testing/pg19_shmem.zig");
 const varatt = @import("pgzx/varatt.zig");
 
 const is_pg19 = pgzx.pg.PG_VERSION_NUM / 10000 == 19;
+
+// Only the unit extension can simulate failure of this specific allocation.
+pub var pgzx_test_fail_batch_guard = false;
 
 pub export fn _PG_init() void {
     guc_tests.register();

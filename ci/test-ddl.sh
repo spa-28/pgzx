@@ -16,10 +16,12 @@ sdk_major=${BASH_REMATCH[1]}
 if [[ -n ${PGZX_POSTGRES_VERSION:-} ]]; then
 	[[ $sdk_major == "$PGZX_POSTGRES_VERSION" ]]
 fi
-pg_home=$(dirname -- "$("${PG_CONFIG:-pg_config}" --bindir)")
-extension_subdir=$(realpath -m --relative-to="$pg_home" -- "$("${PG_CONFIG:-pg_config}" --sharedir)/extension")
-module_subdir=$(realpath -m --relative-to="$pg_home" -- "$("${PG_CONFIG:-pg_config}" --pkglibdir)")
-if [[ $module_subdir == .. || $module_subdir == ../* ]]; then module_subdir=lib; fi
+# shellcheck source=/dev/null
+source "$root/ci/stage-sdk.sh"
+stage_sdk "$work"
+: "${module_subdir:?stage_sdk must set the module directory}"
+extension_subdir=share/extension
+source_pg_config=${PGZX_SOURCE_PG_CONFIG:-$PGZX_STAGE_SDK}
 ln -s "$root" "$work/pgzx"
 cp -R "$root/ci/ddl" "$work/app"
 cd -- "$work/app"
@@ -104,8 +106,7 @@ test ! -e "$work/first/share/escape--1.0.sql"
 DESTDIR="$work/destdir" build sql -Dpoison=true -p /package
 cmp "$first" "$work/destdir/package/$extension_subdir/demo--1.0.sql"
 # Synthetic split layout keeps real headers but requires an explicit live module path.
-real_pg_config=$(command -v "${PG_CONFIG:-pg_config}")
-export PGZX_DDL_REAL_PG_CONFIG=$real_pg_config PGZX_DDL_SPLIT=$work/split
+export PGZX_DDL_REAL_PG_CONFIG=$PGZX_STAGE_SDK PGZX_DDL_SPLIT=$work/split
 mkdir -p "$work/split/bin" "$work/modules"
 cat >"$work/split-pg_config" <<'EOF'
 #!/usr/bin/env bash
@@ -163,28 +164,31 @@ done < <(find .zig-cache -type f -name pgzx-ddl -print0)
 printf 'PASS: opt-in, deterministic target SQL, cached conflicts, links, traversal and staged install\n'
 if [[ ${PGZX_DDL_BUILD_ONLY:-0} == 1 ]]; then exit 0; fi
 # CI has an installed PostgreSQL, not Docker. Relocate it into this disposable test tree.
-PRJ_ROOT=$root PG_CONFIG=${PGZX_SOURCE_PG_CONFIG:-$real_pg_config} "$root/dev/bin/pglocal" "$work/pg" >"$work/pglocal.log" 2>&1
+PRJ_ROOT=$root PG_CONFIG=$source_pg_config "$root/dev/bin/pglocal" "$work/pg" >"$work/pglocal.log" 2>&1
 pg=$(realpath "$work/pg/default")
 [[ $pg == "$(realpath "$work/pg")/"* ]]
-# Nix ships pg_config separately from the server binaries. Reuse the relative
-# module path already checked by the staged install, including lib/postgresql.
-export NIX_PGLIBDIR="$pg/lib"
-module_dir=$pg/$module_subdir
+# Ask the relocated binaries, not the staging wrapper. In a split Nix
+# installation pg_config is separate and NIX_PGLIBDIR selects the modules.
+unset NIX_PGLIBDIR
+if [[ -x $pg/bin/pg_config ]]; then
+	module_dir=$("$pg/bin/pg_config" --pkglibdir)
+	share_dir=$("$pg/bin/pg_config" --sharedir)
+else
+	module_dir=$pg/$module_subdir
+	share_dir=$pg/share/postgresql
+	if [[ -f $pg/share/postgres.bki ]]; then share_dir=$pg/share; fi
+fi
+[[ -f $share_dir/postgres.bki ]] || {
+	printf 'Missing relocated catalog: %s\n' "$share_dir" >&2
+	exit 1
+}
 # Never copy through pglocal's aliases into the source installation or Nix store.
-for dir in "$pg/lib" "$module_dir" "$pg/share/postgresql/extension"; do
+for dir in "$module_dir" "$share_dir/extension"; do
 	[[ $(realpath -m -- "$dir") == "$pg/"* ]]
 done
-mkdir -p -- "$module_dir"
-# Retain the flat copy for NIX_PGLIBDIR even if pg_config reports another layout.
-cp --remove-destination -- "$work/native/$module_subdir/demo.so" "$pg/lib/demo.so"
-if [[ $module_dir != "$pg/lib" ]]; then
-	# pglocal flattened these modules; initdb needs dict_snowball at the real $libdir.
-	for module in "$pg/lib/"*.so*; do
-		[[ -f $module ]] || continue
-		cp -L --remove-destination -- "$module" "$module_dir/"
-	done
-fi
-cp --remove-destination -- "$work/native/$extension_subdir/"* "$pg/share/postgresql/extension/"
+export NIX_PGLIBDIR="$module_dir"
+cp --remove-destination -- "$work/native/$module_subdir/demo.so" "$module_dir/demo.so"
+cp --remove-destination -- "$work/native/$extension_subdir/"* "$share_dir/extension/"
 export PATH="$pg/bin:$PATH"
 # Keep Unix socket paths short even when retained evidence lives deep in the checkout.
 PGHOST=$(mktemp -d "${TMPDIR:-/tmp}/pgzx-ddl-socket.XXXXXXXX")

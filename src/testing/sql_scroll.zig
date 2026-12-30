@@ -463,6 +463,10 @@ fn caughtClose(path: enum { same, child, fetch, move }) !void {
         }
         try std.testing.expect(pg.ExecutorFinish_hook == Hook.previous);
         if (path == .fetch or path == .move) _ = try pgzx.spi.exec("DROP FUNCTION pg_temp.pgzx_scroll_close()", .{});
+        // The caught CLOSE left a failed portal, not a usable cursor.
+        try std.testing.expectError(error.SPIClosed, c.move(.forward_all));
+        try std.testing.expectError(error.SPIClosed, c.fetch(.forward_all));
+        try std.testing.expectError(error.SPIClosed, c.inner.fetch(1));
         if (explicit) {
             try c.close();
             try std.testing.expectError(error.SPIClosed, c.move(.forward_all));

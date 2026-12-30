@@ -1,3 +1,4 @@
+// Modified by the spa-28/pgzx maintainers from xataio/pgzx.
 //! Implement type safe Postgres HTAB API defined in hsearch.h.
 //!
 //! hsearch provides support for dynamic hash tables. The hash table can

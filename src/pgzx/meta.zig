@@ -1,3 +1,4 @@
+// Modified by the spa-28/pgzx maintainers from xataio/pgzx.
 pub inline fn isPointer(comptime T: type) bool {
     return @typeInfo(T) == .pointer and !isSlice(T);
 }

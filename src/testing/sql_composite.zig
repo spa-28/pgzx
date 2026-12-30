@@ -210,7 +210,6 @@ fn expired() !Pair {
 }
 fn optionalSet(out: *sql.SetOf(?Pair), pair: ?Pair) !void {
     try out.put(pair);
-    try out.put(null);
 }
 fn borrowedSet(out: *sql.SetOf(Pair)) !void {
     try out.put(try expired());
@@ -237,10 +236,10 @@ fn nestedChangedSet(out: *sql.SetOf(?Box), change: bool) !void {
             \\  END IF;
             \\END $$;
         , .{});
-    } else {
-        try out.put(.{ .value = .{ .pair = .{ .value = .{ .n = 7, .t = "first" } } } });
+        return out.put(null); // The stale descriptor must be rejected before the NULL.
     }
-    try out.put(null);
+    try out.put(.{ .value = .{ .pair = .{ .value = .{ .n = 7, .t = "first" } } } });
+    try out.put(.{ .value = .{ .pair = null } });
 }
 comptime {
     sql.function("pgzx_composite_calls", calls);
@@ -288,11 +287,23 @@ pub fn testCompositeSetExpandsNamedResultButNotCompositeFields() !void {
     try std.testing.expect(record.next());
     const present = (try record.get(?Pair, 1)).?;
     try std.testing.expect(present.value.n == null and present.value.t == null);
-    var optional = try s.query("SELECT count(*),count(n) FROM a.optional(ROW(7,'first'))", .{});
+    // A materialized tuple can have NULL fields but cannot itself be SQL NULL.
+    _ = try pgzx.spi.exec(
+        \\DO $$ BEGIN
+        \\  BEGIN PERFORM a.optional(NULL); RAISE EXCEPTION 'NULL composite became an all-NULL tuple';
+        \\  EXCEPTION WHEN SQLSTATE '22004' THEN NULL; END;
+        \\  BEGIN PERFORM * FROM a.one_field(NULL); RAISE EXCEPTION 'NULL expanded OUT became an all-NULL tuple';
+        \\  EXCEPTION WHEN SQLSTATE '22004' THEN NULL; END;
+        \\END $$;
+    , .{});
+    var optional = try s.query("SELECT (SELECT n FROM a.optional(ROW(7,'first'))), " ++
+        "(SELECT p::text FROM (SELECT a.optional(ROW(NULL,NULL)) p) v), " ++
+        "(SELECT array_agg(pair::text) IS NOT DISTINCT FROM ARRAY[NULL]::text[] FROM a.one_record(NULL) AS r(pair a.pair))", .{});
     defer optional.deinit();
     try std.testing.expect(optional.next());
-    try std.testing.expectEqual(2, try optional.get(i64, 1));
-    try std.testing.expectEqual(1, try optional.get(i64, 2));
+    try std.testing.expectEqual(7, try optional.get(i32, 1));
+    try std.testing.expectEqualStrings("(,)", try optional.get([]const u8, 2));
+    try std.testing.expect(try optional.get(bool, 3));
 }
 
 pub fn testCompositeDetoastsRecordsAndAcceptsOlderPhysicalRows() !void {

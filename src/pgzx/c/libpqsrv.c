@@ -1,3 +1,4 @@
+// Modified by the spa-28/pgzx maintainers from xataio/pgzx.
 #include <postgres.h>
 #include <libpq-fe.h>
 #include <libpq/libpq-be-fe-helpers.h>

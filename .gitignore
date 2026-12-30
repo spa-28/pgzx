@@ -1,8 +1,10 @@
+# Modified by the spa-28/pgzx maintainers from xataio/pgzx.
 /.pre-commit-config.yaml
 compile_commands.json
 .cache
 .zig-cache/
 zig-out/
+zig-pkg/
 regression.out
 regression.diffs
 results/

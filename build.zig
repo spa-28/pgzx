@@ -1,3 +1,4 @@
+// Modified by the spa-28/pgzx maintainers from xataio/pgzx.
 const std = @import("std");
 
 pub const Build = @import("src/pgzx/build.zig");

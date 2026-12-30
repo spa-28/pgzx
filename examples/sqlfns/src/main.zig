@@ -1,3 +1,4 @@
+// Modified by the spa-28/pgzx maintainers from xataio/pgzx.
 // With this extension we want to show you how you can use pgzx to create
 // and export functions to PostgreSQL.
 

@@ -12,6 +12,10 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/pgzx-api.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 unset DESTDIR
+# shellcheck source=/dev/null
+source "$root/ci/stage-sdk.sh"
+stage_sdk "$work"
+: "${module_subdir:?stage_sdk must set the module directory}"
 ln -s "$root" "$work/pgzx"
 mkdir "$work/app"
 cp -R "$root/nix/templates/init/"{build.zig,build.zig.zon,extension,src} "$work/app/"
@@ -52,7 +56,7 @@ fn probe() !void {
   try saved.close();
 }'
 zig build -p "$work/stage" "$@"
-test -s "$work/stage/lib/my_extension.so"
+test -s "$work/stage/$module_subdir/my_extension.so"
 # End SavedPlan external positive contract.
 
 # Scroll external positive contract.
@@ -85,12 +89,12 @@ fn probe() !void {
   try plan.close();
 }'
 zig build -p "$work/stage" "$@"
-test -s "$work/stage/lib/my_extension.so"
+test -s "$work/stage/$module_subdir/my_extension.so"
 # End Scroll external positive contract.
 
 probe 'fn probe(x: ?i32) ?i32 { return x; }'
 zig build -p "$work/stage" "$@"
-test -s "$work/stage/lib/my_extension.so"
+test -s "$work/stage/$module_subdir/my_extension.so"
 probe 'fn probe(x: ?z.sql.Bytea, id: z.sql.Uuid) ?z.sql.Uuid { return if (x != null) id else null; }'
 zig build -p "$work/stage" "$@"
 # Instantiate every supported encoder and owned/borrowed SPI reads externally.
@@ -351,7 +355,7 @@ comptime {
 '
 probe "$new_api_source"
 zig build -p "$work/stage" "$@"
-test -s "$work/stage/lib/my_extension.so"
+test -s "$work/stage/$module_subdir/my_extension.so"
 
 # A separate external consumer instantiates every event metadata method.
 probe 'fn probe(x:i32) i32 {return x;}
@@ -370,7 +374,7 @@ fn explicit(_: *const z.sql.EventTrigger) error{Failed}!void {}
 comptime {z.sql.eventTrigger("event",event);z.sql.eventTrigger("infallible",infallible);z.sql.eventTrigger("explicit",explicit);}
 '
 zig build -p "$work/stage" "$@"
-test -s "$work/stage/lib/my_extension.so"
+test -s "$work/stage/$module_subdir/my_extension.so"
 
 rejected=0
 reject() {
@@ -491,7 +495,7 @@ probe "$hold_source
   try forward.close(s);
 }"
 zig build -p "$work/stage" "$@"
-test -s "$work/stage/lib/my_extension.so"
+test -s "$work/stage/$module_subdir/my_extension.so"
 reject "$hold_source _ = try forward.fetch(s, .backward_all); }" "type 'i64' has no members" "$@"
 reject "$hold_source _ = try forward.move(s, .forward_all); }" "no field or member function named 'move'" "$@"
 reject "$hold_source _ = try scroll.fetch(s, 1); }" "expected type 'pgzx.spi.CursorDirection'" "$@"
@@ -615,6 +619,7 @@ const d = z.sql.ddl;
 fn probe(x:i32) i32 {return x;}
 fn other(x:i32) i64 {return x;}
 fn step(s:i64, x:i32) i64 {return s+x;}
+fn matched(s:i64, x:i64) i64 {return s+x;}
 fn final(s:i64) i64 {return s;}
 fn empty(s:i64) i64 {return s;}
 const E = z.sql.Enum(.{.extension="demo",.name="mood"},enum {ok});
@@ -664,6 +669,8 @@ for entry in \
 	'.{d.function("f","bad-symbol",probe,.{})}|callback symbol must be a C identifier' \
 	'.{d.function("f","a",probe,.{}),d.function("f","b",alias,.{})}|duplicate SQL overload' \
 	'.{d.function("f","a",namedArray,.{}),d.function("f","b",exactArray,.{})}|duplicate SQL overload' \
+	'.{d.aggregate("sum","s",step,"f",final,.{})}|aggregate step requires optional state or STRICT without initial' \
+	'.{d.aggregate("sum","s",matched,"f",final,.{.step=.{.strict=true}})}|aggregate final requires optional state or STRICT without initial' \
 	'.{d.aggregate("sum","s",empty,"f",final,.{.step=.{.strict=true}})}|STRICT aggregate without initial requires a first input matching its state type' \
 	'.{d.aggregate("sum","s",step,"f",final,.{.step=.{.strict=true}})}|STRICT aggregate without initial requires a first input matching its state type' \
 	'.{d.define(z.sql.Enum(.{.extension="demo",.name="label"},enum {@"MODULE_PATHNAME"}))}|unsafe extension substitution' \
@@ -672,7 +679,7 @@ for entry in \
 	reject "$ddl_prefix comptime {_ = d.render(\"demo\",${entry%|*});}" "${entry#*|}" "$@"
 done
 # Distinct scalar/array inputs and explicit foreign/schema references remain valid.
-probe "$ddl_prefix comptime {_ = d.render(\"demo\",.{d.requires(\"other\",\"dep\"),d.function(\"foreign\",\"a\",foreign,.{}),d.function(\"qualified\",\"b\",qualified,.{}),d.function(\"f\",\"c\",probe,.{}),d.function(\"f\",\"e\",namedArray,.{}),d.aggregate(\"sum\",\"s\",step,\"r\",final,.{.initial=\"0\",.step=.{.strict=true}})});}"
+probe "$ddl_prefix comptime {_ = d.render(\"demo\",.{d.requires(\"other\",\"dep\"),d.function(\"foreign\",\"a\",foreign,.{}),d.function(\"qualified\",\"b\",qualified,.{}),d.function(\"f\",\"c\",probe,.{}),d.function(\"f\",\"e\",namedArray,.{}),d.aggregate(\"sum\",\"s\",step,\"r\",final,.{.initial=\"0\",.step=.{.strict=true}}),d.aggregate(\"matched\",\"ms\",matched,\"mf\",final,.{.step=.{.strict=true},.final=.{.strict=true}})});}"
 zig build -p "$work/stage" "$@"
 # All four codec hooks are instantiated through native registration, not just reflected.
 for hook in parse format encode decode; do
@@ -1172,7 +1179,7 @@ comptime {
 }
 '
 zig build -p "$work/stage" "$@"
-test -s "$work/stage/lib/my_extension.so"
+test -s "$work/stage/$module_subdir/my_extension.so"
 # Local validation is eager, with no render/registration required. The same
 # malformed declarations also fail when consumed by the renderer.
 for consumer in '_ = DECL;' '_ = d.render("demo",.{DECL});'; do

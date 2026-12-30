@@ -124,10 +124,15 @@ set -eu
 case "$*" in
 --version) printf 'PostgreSQL 19.0\n' ;;
 --bindir) printf '%s/bin\n' "$PG_HOME" ;;
---includedir | --pkgincludedir | --includedir-server) printf '%s/include\n' "$PG_HOME" ;;
---libdir | --pkglibdir) printf '%s/lib\n' "$PG_HOME" ;;
---localedir) printf '%s/locale\n' "$PG_HOME" ;;
---sharedir) printf '%s/share-link\n' "$PG_HOME" ;;
+--includedir | --pkgincludedir) printf '%s/include\n' "$PG_HOME" ;;
+--includedir-server) printf '%s/%s\n' "$PG_HOME" "${HEADERS:-include}" ;;
+--libdir) printf '%s/%s\n' "$PG_HOME" "${LIBS:-lib}" ;;
+--pkglibdir) printf '%s/%s\n' "$PG_HOME" "${MODULES:-lib}" ;;
+--localedir)
+	if [[ ${FAIL_LOCALE:-0} == 1 ]]; then exit 7; fi
+	printf '%s/share/locale\n' "$PG_HOME"
+	;;
+--sharedir) printf '%s/%s\n' "$PG_HOME" "${SHARE:-share-link}" ;;
 *) exit 2 ;;
 esac
 STUB
@@ -144,7 +149,7 @@ ln -s missing.sql "$pg/sql/dangling.sql"
 printf 'original\n' >"$pg/extensions/test.control"
 printf 'SELECT 1;\n' >"$pg/sql/sub/test.sql"
 chmod -R u-w "$pg/extensions" "$pg/sql"
-dest=$fixture/local/19/share/postgresql/extension
+dest=$fixture/local/19/share-link/extension
 mkdir -p "${dest%/*}" "$fixture/untouched"
 printf 'untouched\n' >"$fixture/untouched/test.control"
 ln -s "$fixture/untouched" "$dest"
@@ -169,6 +174,120 @@ for run in initial restart; do
 done
 [[ $(<"$dest/local.control") == local && ! -e $pg/share/extension/local.control &&
 $(<"$pg/sql/sub/test.sql") == 'SELECT 1;' ]] || fail 'restart lost a local install or wrote through a source link'
+
+# Source builds may use plain share/ and nested modules. Neither tree may
+# be installed through an old destination alias into the original SDK.
+mkdir -p "$pg/lib/postgresql" "$pg/include/postgresql/server" "$fixture/plain/19/lib"
+printf 'header\n' >"$pg/include/postgresql/server/postgres.h"
+printf 'catalog\n' >"$pg/share/postgres.bki"
+printf 'module\n' >"$pg/lib/postgresql/dict_snowball.so"
+ln -s "$fixture/untouched" "$fixture/plain/19/lib/postgresql"
+mkdir -p "$fixture/untouched/locale"
+printf 'original\n' >"$fixture/untouched/locale/test.mo"
+mkdir -p "$pg/share/locale"
+printf 'relocated\n' >"$pg/share/locale/test.mo"
+ln -s "$fixture/untouched" "$fixture/plain/19/share"
+isolated SHARE=share MODULES=lib/postgresql HEADERS=include/postgresql/server pglocal "$fixture/plain" >"$output" 2>&1 || fail 'plain share relocation'
+[[ $(<"$fixture/untouched/locale/test.mo") == original && $(<"$fixture/plain/19/share/locale/test.mo") == relocated ]] || fail 'locale copied through share alias'
+[[ -s $fixture/plain/19/include/postgresql/server/postgres.h ]] || fail 'missing relocated server headers'
+[[ -s $fixture/plain/19/share/postgres.bki && -s $fixture/plain/19/share/extension/test.control &&
+	-s $fixture/plain/19/lib/postgresql/dict_snowball.so && ! -e $fixture/untouched/dict_snowball.so ]] || fail 'wrong relocated share or module layout'
+
+# A split SDK can expose the whole package include tree through a link.
+mv "$pg/include/postgresql" "$fixture/headers"
+ln -s "$fixture/headers" "$pg/include/postgresql"
+chmod u-w "$fixture/headers/server"
+headers=$fixture/split/19/include/postgresql
+for run in initial restart; do
+	isolated SHARE=share MODULES=lib/postgresql HEADERS=include/postgresql/server pglocal "$fixture/split" >"$output" 2>&1 || fail "split headers ($run)"
+	[[ ! -L $headers && ! $headers/server -ef $fixture/headers/server &&
+		$(<"$headers/server/postgres.h") == header && $pg/include/postgresql -ef $fixture/headers &&
+		$(<"$fixture/headers/server/postgres.h") == header && -z $(find "$fixture/headers/server" -perm -u=w -type d -print -quit) ]] || fail "aliased or modified SDK headers ($run)"
+done
+
+# Do not flatten the directories compiled into a standalone PostgreSQL.
+mkdir -p "$pg/lib64/pgsql" "$pg/share/pgsql/extension" "$fixture/custom/19"
+printf 'library\n' >"$pg/lib64/libpq.so.5"
+ln -s libpq.so.5 "$pg/lib64/libpq.so"
+printf 'module\n' >"$pg/lib64/pgsql/dict_snowball.so"
+printf 'control\n' >"$pg/share/pgsql/extension/test.control"
+ln -s "$fixture/untouched" "$fixture/custom/19/lib64"
+isolated LIBS=lib64 MODULES=lib64/pgsql SHARE=share/pgsql pglocal "$fixture/custom" >"$output" 2>&1 || fail 'custom directory relocation'
+[[ $fixture/custom/19/lib64/libpq.so -ef $fixture/custom/19/lib64/libpq.so.5 && -s $fixture/custom/19/lib64/pgsql/dict_snowball.so &&
+	-s $fixture/custom/19/share/pgsql/extension/test.control && ! -e $fixture/untouched/pgsql ]] || fail 'custom directories flattened or linked'
+
+# A missing locale tree is fine, but a failed pg_config query is not.
+if isolated FAIL_LOCALE=1 pglocal "$fixture/failed" >"$output" 2>&1; then fail 'ignored failed --localedir'; fi
+
+# PostgreSQL matches the suffix of the real executable path, not the bin alias.
+usr=$fixture/debian/usr
+sdk=$usr/lib/postgresql/19
+mkdir -p "$sdk"/{bin,lib,include} "$usr/share/postgresql/19/extension" "$usr/include/postgresql/19/server"
+printf 'binary\n' >"$sdk/bin/postgres"
+cat >"$sdk/bin/pg_config" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+bin=$(dirname "$(realpath "$0")")
+case $1 in
+--version) printf 'PostgreSQL 19.0\n' ;;
+--bindir) printf '%s\n' "$bin" ;;
+--libdir | --pkglibdir) realpath "$bin/../lib" ;;
+--includedir | --pkgincludedir) realpath "$bin/../../../../include/postgresql" ;;
+--includedir-server) realpath "$bin/../../../../include/postgresql/19/server" ;;
+--localedir) realpath "$bin/../../../../share/locale" ;;
+--sharedir) realpath "$bin/../../../../share/postgresql/19" ;;
+*) exit 7 ;;
+esac
+STUB
+chmod +x "$sdk/bin/pg_config"
+printf 'module\n' >"$sdk/lib/dict_snowball.so"
+printf 'catalog\n' >"$usr/share/postgresql/19/postgres.bki"
+printf 'header\n' >"$usr/include/postgresql/19/server/postgres.h"
+source_config=$sdk/bin/pg_config
+output_root=$fixture/deb
+for run in initial restart from-relocated; do
+	if [[ $run == from-relocated ]]; then
+		source_config=$fixture/deb/default/bin/pg_config
+		output_root=$fixture/second
+	fi
+	isolated PG_CONFIG="$source_config" pglocal "$output_root" >"$output" 2>&1 || fail "Debian relocation ($run)"
+	local_root=$output_root/19
+	# The build helper makes both install directories relative to --bindir/..
+	config=$output_root/default/bin/pg_config
+	base=$(dirname "$("$config" --bindir)")
+	[[ $base -ef $local_root && $("$config" --pkglibdir) == "$local_root/lib/postgresql/19/lib" &&
+	$("$config" --sharedir) == "$local_root/share/postgresql/19" ]] || fail "Debian build prefix ($run)"
+	[[ $(realpath "$local_root/bin/postgres") == "$local_root/lib/postgresql/19/bin/postgres" &&
+	-s $local_root/lib/postgresql/19/lib/dict_snowball.so && -s $local_root/share/postgresql/19/postgres.bki &&
+	-s $local_root/include/postgresql/19/server/postgres.h ]] || fail "Debian runtime paths ($run)"
+done
+
+# Stop at the next compiler invocation after a staged build: the real probes
+# must isolate SQL and discover the nested library to get that far.
+mkdir "$fixture/probe"
+cat >"$fixture/probe/zig" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+[[ $("$PG_CONFIG" --sharedir) == "$PG_HOME/share" ]] || exit 1
+[[ $("$PG_CONFIG" --pkglibdir) == "$PG_HOME/lib/postgresql" ]] || exit 1
+if [[ $* == *-Dsql=false* ]]; then printf 'no such step: sql\n'; exit 1; fi
+while [[ $1 != -p ]]; do shift; done
+if [[ -f $FIXTURE/staged ]]; then exit 42; fi
+mkdir -p "$2/lib/postgresql"
+printf 'module\n' >"$2/lib/postgresql/$MODULE_NAME.so"
+: >"$FIXTURE/staged"
+STUB
+chmod +x "$fixture/probe/zig"
+for probe in sql-api ddl; do
+	module=my_extension
+	if [[ $probe == ddl ]]; then module=demo; fi
+	output=$fixture/$probe.log
+	rm -f "$fixture/staged"
+	status=0
+	isolated TMPDIR="$fixture" PATH="$fixture/probe:$fixture/bin" PG_CONFIG="$fixture/pg_config" \
+		SHARE=../../../share MODULES=lib/postgresql MODULE_NAME="$module" bash "$repo/ci/test-$probe.sh" >"$output" 2>&1 || status=$?
+	[[ $status == 42 ]] || fail "$probe did not isolate sharedir and locate nested module"
+done
 
 # Run real orchestration, one real example, and the real starter script.
 example=examples/sqlfns/ci

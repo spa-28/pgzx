@@ -1,3 +1,4 @@
+// Modified by the spa-28/pgzx maintainers from xataio/pgzx.
 //! PostgreSQL extension module with utility functions for building PostgreSQL extensions with Zig.
 //! During development we will mostly try to use the C API directly, but some functionality like
 //! memory allocation and error handling need to be mapped to Zig.

@@ -1,3 +1,4 @@
+# Template adapted by the spa-28/pgzx maintainers from xataio/pgzx.
 .zig-cache/
 zig-out/
 zig-pkg/

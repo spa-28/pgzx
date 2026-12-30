@@ -1,3 +1,4 @@
+// Modified by the spa-28/pgzx maintainers from xataio/pgzx.
 const std = @import("std");
 
 // Load pgzx build support. The build utilities use pg_config to find all dependencies

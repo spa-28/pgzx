@@ -24,7 +24,8 @@ This changelog covers the independently maintained [spa-28/pgzx](https://github.
 
 ### Fixes and testing
 
-- Preserve PostgreSQL errors and SQLSTATE across Zig callback cleanup. Guard result lifetimes, parameter encoding and cursor cleanup during nested SPI calls.
+- Preserve PostgreSQL errors and SQLSTATE across Zig callback cleanup and fall back to a static message if logging cannot allocate. Invalidate SPI batches on subtransaction rollback and reject navigation on failed portals.
+- Recheck materialized results and composite input types after callback-side DDL. Reject a whole NULL expanded composite in a materialized set rather than substituting an all-NULL tuple. Check for nullable aggregate state when generating SQL without an initial value.
 - Correct memory-context allocation and alignment handling, varlena access, libpq connection handling and version-dependent PostgreSQL interfaces.
 - Support split PostgreSQL installation layouts and explicit libpq library paths for non-native targets. Include the manifest, README and license in the Zig package so a second project can use the shared cache.
 - Exercise standalone extension builds, rejected signatures, generated DDL and SQL regressions on PostgreSQL 15–19. Run database tests on disposable clusters, not an existing installation's data directory.

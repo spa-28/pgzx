@@ -82,6 +82,7 @@ fn readFields(comptime T: type, value: pg.Datum, storage: codec.Storage) !T {
         .borrowed => .borrowed,
         .argument => .argument,
     } };
+    const nested = if (comptime codec.hasCustomCodec(T)) try codec.NestedOids(T).capture();
     var initialized: usize = 0;
     errdefer inline for (info.field_names, info.field_types, 0..) |name, F, i| {
         if (i < initialized) codec.releaseValue(F, @field(result.value, name), storage);
@@ -89,6 +90,12 @@ fn readFields(comptime T: type, value: pg.Datum, storage: codec.Storage) !T {
     inline for (info.field_names, info.field_types, 0..) |name, F, i| {
         @field(result.value, name) = try codec.decode(F, .{ .value = values[i], .isnull = nulls[i] }, try codec.resolve(F), storage);
         initialized += 1;
+        // A custom decoder may run DDL. Keep the original tuple's identities
+        // through the last field, including when a subsequent field is NULL.
+        if (comptime codec.hasCustomCodec(F)) {
+            if (try codec.resolve(T) != oid) return error.SqlTypeMismatch;
+            try nested.validate();
+        }
     }
     return result;
 }
@@ -99,14 +106,14 @@ pub fn write(comptime T: type, value: T, destination: pg.MemoryContext) !pg.Datu
     const info = @typeInfo(T.RowType).@"struct";
     var scratch = try mem.createTempAllocSet("pgzx composite write", .{ .parent = destination });
     defer scratch.deinit();
-    const nested = if (comptime codec.hasCustomEncoder(T)) try codec.NestedOids(T).capture();
+    const nested = if (comptime codec.hasCustomCodec(T)) try codec.NestedOids(T).capture();
     var values: [info.field_names.len]pg.Datum = undefined;
     var nulls: [info.field_names.len]bool = undefined;
     inline for (info.field_names, info.field_types, 0..) |name, F, i| {
         const nd = try codec.encode(F, @field(value.value, name), try codec.resolve(F), scratch.context());
         // Native formation uses the current descriptor. Reject DDL before
         // encoding another field or handing old Datums to that descriptor.
-        if (comptime codec.hasCustomEncoder(F)) {
+        if (comptime codec.hasCustomCodec(F)) {
             if (try codec.resolve(T) != oid) return error.SqlTypeMismatch;
             try nested.validate();
         }

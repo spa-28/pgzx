@@ -1,3 +1,4 @@
+// Modified by the spa-28/pgzx maintainers from xataio/pgzx.
 //! varatt replaces the VA<...> macros from utils/varattr.h that Zig didn't
 //! compile correctly.
 

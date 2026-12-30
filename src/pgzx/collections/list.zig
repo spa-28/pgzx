@@ -1,3 +1,4 @@
+// Modified by the spa-28/pgzx maintainers from xataio/pgzx.
 const pg = @import("pgzx_pgsys");
 
 // Wrapper for postgres lists.

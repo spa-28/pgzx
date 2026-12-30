@@ -7,28 +7,10 @@ trap 'rm -rf -- "$work"' EXIT
 unset DESTDIR ZIG_LOCAL_CACHE_DIR ZIG_PKG_DIR
 export ZIG_GLOBAL_CACHE_DIR="$work/global"
 
-# Keep the fixture's SQL install inside the stage even when the SDK's
-# sharedir is outside the prefix inferred from bindir (e.g. Debian).
-sdk=$(command -v -- "${PG_CONFIG:-pg_config}")
-PGZX_PACKAGE_SDK=$(realpath -ms -- "$sdk")
-export PGZX_PACKAGE_SDK
-bindir=$("$PGZX_PACKAGE_SDK" --bindir)
-libdir=$("$PGZX_PACKAGE_SDK" --pkglibdir)
-PGZX_PACKAGE_PREFIX=$(dirname -- "$bindir")
-export PGZX_PACKAGE_PREFIX
-module_subdir=$(realpath -ms --relative-to="$PGZX_PACKAGE_PREFIX" -- "$libdir")
-if [[ $module_subdir == .. || $module_subdir == ../* ]]; then module_subdir=lib; fi
-cat >"$work/pg_config" <<'EOF'
-#!/usr/bin/env bash
-set -eu
-if [[ $1 == --sharedir ]]; then
-	printf '%s/share\n' "$PGZX_PACKAGE_PREFIX"
-else
-	exec "$PGZX_PACKAGE_SDK" "$@"
-fi
-EOF
-chmod +x "$work/pg_config"
-export PG_CONFIG="$work/pg_config"
+# shellcheck source=/dev/null
+source "$repo/ci/stage-sdk.sh"
+stage_sdk "$work"
+: "${module_subdir:?stage_sdk must set the module directory}"
 
 # Exercise the checkout's package filter without fetching a published revision.
 # Include a top-level directory just like a forge-generated source archive.

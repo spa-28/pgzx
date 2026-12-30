@@ -357,6 +357,44 @@ pub fn testPartialReadAndCopyErrorsReleaseOwnedChildren() !void {
     try std.testing.expect(bounded);
 }
 
+pub fn testCustomDecoderRevalidatesCompositeFields() !void {
+    @import("fmgr.zig").requireDisposable() catch return error.SkipZigTest;
+    const Decoder = struct {
+        pub const Value = bool;
+        pub const storage: sql.StorageLayout = .{ .length = null, .alignment = .int };
+        pub fn decode(bytes: []const u8) !bool {
+            _ = try pgzx.spi.connect();
+            defer pgzx.spi.finish();
+            _ = try pgzx.spi.exec("ALTER TYPE a.flag RENAME TO old_flag; CREATE TYPE a.flag AS ENUM ('other')", .{});
+            // Make the live descriptor valid again without changing a.input's OID.
+            if (std.mem.eql(u8, bytes, "rebind"))
+                _ = try pgzx.spi.exec("ALTER TYPE a.input ALTER ATTRIBUTE e TYPE a.flag", .{});
+            return true;
+        }
+        pub fn encode(_: bool) ![]const u8 {
+            return "x";
+        }
+    };
+    const Bytes = sql.Custom(.{ .schema = "pg_catalog", .name = "bytea" }, Decoder);
+    const Flag = sql.Enum(.{ .schema = "a", .name = "flag" }, enum { ok });
+    const Input = sql.Composite(.{ .schema = "a", .name = "input" }, struct { b: Bytes, e: ?Flag });
+    const s = try pgzx.spi.connect();
+    defer pgzx.spi.finish();
+    for ([_][:0]const u8{
+        "SELECT ROW('x','ok')::a.input",
+        "SELECT ROW('x',NULL)::a.input",
+        // No enum payload to decode: only the captured field OID detects the change.
+        "SELECT ROW('rebind',NULL)::a.input",
+    }) |statement| {
+        _ = try pgzx.spi.exec("CREATE SCHEMA a; CREATE TYPE a.flag AS ENUM ('ok'); CREATE TYPE a.input AS (b bytea,e a.flag)", .{});
+        defer _ = pgzx.spi.exec("DROP SCHEMA a CASCADE", .{}) catch {};
+        var rows = try s.query(statement, .{});
+        defer rows.deinit();
+        try std.testing.expect(rows.next());
+        try std.testing.expectError(error.SqlTypeMismatch, rows.get(Input, 1));
+    }
+}
+
 pub fn testCustomUnalignedPackedVarlenaAndDecodeContext() !void {
     const varatt = @import("../pgzx/varatt.zig");
     var packed_bytes: [8]u8 align(4) = undefined;

@@ -471,6 +471,71 @@ fn nestedEncoder(where: i32) !Rows(Outer) {
 fn namedEncoded(change: bool) Rows(NamedEncoded) {
     return .{ .value = .{ .value = encoded(change).value }, .left = 1 };
 }
+// Exercise the same catalog changes as the stream fixtures, including changes
+// after the final put and callbacks that never emit a row.
+fn positionalSet(out: *sql.SetOf(struct { n: i32, t: []const u8 }), mode: i32) !void {
+    if (mode == 1 or mode == 4) try changePositionalLayout();
+    if (mode == 4) {
+        // Validate the restored layout in a child, then abort it. The parent
+        // sees varchar(2) again without a command counter increment.
+        const ctx = pg.CurrentMemoryContext;
+        const owner = pg.CurrentResourceOwner;
+        try pgzx.err.wrap(pg.BeginInternalSubTransaction, .{null});
+        defer {
+            _ = pg.MemoryContextSwitchTo(ctx);
+            pg.RollbackAndReleaseCurrentSubTransaction();
+            pg.CurrentResourceOwner = owner;
+        }
+        _ = try pgzx.spi.connect();
+        defer pgzx.spi.finish();
+        _ = try pgzx.spi.exec("ALTER TYPE a.stream_positional ALTER ATTRIBUTE t TYPE text", .{});
+        out.put(.{ .n = 0, .t = "ok" }) catch |e| {
+            if (e == error.SqlTypeMismatch) return error.RestoredLayoutRejected;
+            return e;
+        };
+    }
+    if (mode != 3) try out.put(.{ .n = 1, .t = "example" });
+    if (mode == 1 or mode == 4) return error.StaleRowAccepted;
+    if (mode == 2 or mode == 3) try changePositionalLayout();
+}
+fn lateSet(out: *sql.SetOf(NamedEncoded)) !void {
+    try out.put(namedEncoded(true).value);
+    return error.StaleRowAccepted;
+}
+fn nestedSet(out: *sql.SetOf(Outer), mode: i32) !void {
+    if (mode == 3) _ = try LateCodec.encode(.replace);
+    try out.put(nestedScalar(mode).value);
+    return error.StaleRowAccepted;
+}
+
+pub fn testMaterializedSetRechecksLayoutAndNestedIdentities() !void {
+    disposable() catch return error.SkipZigTest;
+    _ = try pgzx.spi.connect();
+    defer pgzx.spi.finish();
+    _ = try pgzx.spi.exec(
+        \\DO $$ DECLARE q text; BEGIN
+        \\  CREATE SCHEMA a;
+        \\  CREATE TYPE a.stream_positional AS (n integer,t text);
+        \\  CREATE TYPE a.stream_encoded AS (t text,b bytea);
+        \\  CREATE TYPE a.flag AS ENUM ('ok');
+        \\  CREATE TYPE a.inner_pair AS (e a.flag,b bytea);
+        \\  CREATE TYPE a.outer_pair AS (i a.inner_pair,b bytea);
+        \\  CREATE FUNCTION a.pos(integer) RETURNS SETOF a.stream_positional AS '$libdir/pgzx_unit','pgzx_set_positional' LANGUAGE C;
+        \\  CREATE FUNCTION a.late() RETURNS SETOF a.stream_encoded AS '$libdir/pgzx_unit','pgzx_set_late' LANGUAGE C;
+        \\  CREATE FUNCTION a.nested(integer) RETURNS SETOF a.outer_pair AS '$libdir/pgzx_unit','pgzx_set_nested' LANGUAGE C;
+        \\  FOREACH q IN ARRAY ARRAY['SELECT a.pos(1)', 'SELECT * FROM a.pos(2)', 'SELECT a.pos(3)', 'SELECT a.pos(4)',
+        \\    'SELECT * FROM a.late()', 'SELECT a.nested(2)', 'SELECT * FROM a.nested(3)'] LOOP
+        \\    BEGIN EXECUTE q; RAISE EXCEPTION 'stale materialized result accepted: %',q;
+        \\    EXCEPTION WHEN datatype_mismatch THEN
+        \\      IF SQLERRM IS DISTINCT FROM 'SQL conversion failed: SqlTypeMismatch' THEN RAISE; END IF;
+        \\    END;
+        \\  END LOOP;
+        \\  IF (SELECT t FROM a.pos(0)) IS DISTINCT FROM 'example' THEN RAISE EXCEPTION 'expected ordinary row'; END IF;
+        \\  RAISE EXCEPTION SQLSTATE 'PT001';
+        \\EXCEPTION WHEN SQLSTATE 'PT001' THEN NULL; END $$;
+    , .{});
+}
+
 const ChangedFields = struct {
     mode: i32,
     pub fn next(self: *ChangedFields) !sql.StreamStep(Wrapped) {
@@ -558,6 +623,9 @@ comptime {
     sql.streamFunction("pgzx_stream_changed", changed);
     sql.streamFunction("pgzx_stream_changed_factory", changedFactory);
     sql.streamFunction("pgzx_stream_changed_fields", changedFields);
+    sql.setFunction("pgzx_set_positional", positionalSet);
+    sql.setFunction("pgzx_set_late", lateSet);
+    sql.setFunction("pgzx_set_nested", nestedSet);
     sql.streamFunction("pgzx_stream_positional", positional);
     sql.streamFunction("pgzx_stream_encoded", encoded);
     sql.streamFunction("pgzx_stream_named_encoded", namedEncoded);

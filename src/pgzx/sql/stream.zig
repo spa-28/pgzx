@@ -73,61 +73,7 @@ pub inline fn streamFunction(comptime name: []const u8, comptime factory: anytyp
     function.exportCallback(name, &Wrapper.call);
 }
 
-// Physical result representation is determined by pg_proc and the native call
-// descriptor, not by the number of Zig fields or expectedDesc alone.
-const Layout = struct {
-    result_oid: pg.Oid,
-    descriptor: pg.TupleDesc,
-    expanded: bool,
-    tuple: bool,
-
-    fn checkDescriptor(self: Layout, comptime T: type, desc: pg.TupleDesc) !void {
-        const E = comptime set.expandedType(T);
-        if (comptime E != void) {
-            if (self.expanded) return set.validateDescriptor(E.RowType, desc);
-        }
-        if (self.tuple or desc != null) try set.validateDescriptor(T, desc);
-    }
-
-    fn validate(self: Layout, comptime T: type) !void {
-        const E = comptime set.expandedType(T);
-        if (comptime E != void) {
-            if (self.expanded and self.result_oid != try codec.resolve(E)) return error.SqlTypeMismatch;
-        }
-        if (comptime codec.describe(T)) |d| {
-            if (self.result_oid != try d.resolve()) return error.SqlTypeMismatch;
-        } else if (!self.tuple) {
-            const columns = comptime set.columns(T);
-            if (columns.len != 1 or self.result_oid != try columns[0].resolve()) return error.SqlTypeMismatch;
-        }
-        // Compare current nested identities with the held physical OIDs, even
-        // for NULL and before touching borrowed fields.
-        try self.checkDescriptor(T, self.descriptor);
-    }
-
-    fn forCall(comptime T: type, fcinfo: pg.FunctionCallInfo, result_oid: pg.Oid) !Layout {
-        var desc: pg.TupleDesc = null;
-        const kind = try err.wrap(pg.get_call_result_type, .{ fcinfo, @as([*c]pg.Oid, null), &desc });
-        var layout = Layout{ .result_oid = result_oid, .descriptor = desc, .expanded = false, .tuple = false };
-        const E = comptime set.expandedType(T);
-        if (comptime E != void) {
-            layout.expanded = result_oid == try codec.resolve(E);
-        }
-        if (layout.expanded) {
-            if (kind != pg.TYPEFUNC_COMPOSITE) return error.SqlTypeMismatch;
-        } else if (comptime codec.describe(T) != null) {
-            if (kind != pg.TYPEFUNC_SCALAR) return error.SqlTypeMismatch;
-        } else {
-            if (kind == pg.TYPEFUNC_COMPOSITE) {
-                layout.tuple = true;
-            } else if (kind != pg.TYPEFUNC_SCALAR) return error.SqlTypeMismatch;
-        }
-        try layout.validate(T);
-        const result: *pg.ReturnSetInfo = @ptrCast(@alignCast(fcinfo.*.resultinfo));
-        if (result.expectedDesc != null) try layout.checkDescriptor(T, result.expectedDesc);
-        return layout;
-    }
-};
+const Layout = set.Layout;
 
 fn Frame(comptime factory: anytype) type {
     const S = signature(factory);
@@ -147,19 +93,14 @@ fn Frame(comptime factory: anytype) type {
         }
 
         fn validateCurrent(self: *const @This(), fcinfo: pg.FunctionCallInfo) !void {
-            try self.layout.validate(T);
-            try self.nested.validate();
-            // A positional row has no named codec for its SQL result type.
-            // Recheck the native descriptor in per-call memory after callbacks.
-            if (self.layout.tuple and self.layout.result_oid != pg.RECORDOID)
-                _ = try Layout.forCall(T, fcinfo, self.layout.result_oid);
+            try self.layout.validateCurrent(T, fcinfo, &self.nested);
         }
 
         fn encodeField(self: *const @This(), fcinfo: pg.FunctionCallInfo, value: anytype, oid: pg.Oid, destination: pg.MemoryContext) !pg.NullableDatum {
             const F = @TypeOf(value);
             const nd = try codec.encode(F, value, oid, destination);
             // A hook can change an earlier column, even on the last row (LIMIT 1).
-            if (comptime codec.hasCustomEncoder(F)) try self.validateCurrent(fcinfo);
+            if (comptime codec.hasCustomCodec(F)) try self.validateCurrent(fcinfo);
             return nd;
         }
 

@@ -1,5 +1,7 @@
 # pgaudit_zig - Sample PostgreSQL extension using Zig
 
+*Modified by the spa-28/pgzx maintainers from xataio/pgzx.*
+
 This is a sample PostgreSQL extension written in Zig. It is not meant for production use (use pgaudit), but rather to show how to use pgzx on a more complex example. It follows roughly the same approach as pgaudit, but it is not a complete implementation.
 
 ## Functionality

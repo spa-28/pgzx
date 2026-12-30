@@ -1,3 +1,4 @@
+// Modified by the spa-28/pgzx maintainers from xataio/pgzx.
 //! PostgreSQL system LWLocks. Never use a fixed MainLWLockArray index across versions.
 const std = @import("std");
 const pg = @import("pgzx_pgsys");

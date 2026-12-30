@@ -1,3 +1,4 @@
+// Modified by the spa-28/pgzx maintainers from xataio/pgzx.
 const std = @import("std");
 const pg = @import("pgzx_pgsys");
 
@@ -153,6 +154,13 @@ const CursorLink = struct {
     fn onPortalReset(arg: ?*anyopaque) callconv(.c) void {
         const self: *CursorLink = @ptrCast(@alignCast(arg orelse return));
         self.portal = null;
+    }
+
+    // A caught CLOSE error can leave a failed portal that still needs to
+    // be dropped. Reject navigation without preventing explicit cleanup.
+    fn readyPortal(self: *const CursorLink) error{SPIClosed}!pg.Portal {
+        if (self.portal == null or self.portal.*.status != pg.PORTAL_READY) return error.SPIClosed;
+        return self.portal;
     }
 
     fn closeNative(self: *CursorLink) !void {
@@ -320,8 +328,7 @@ pub const Session = struct {
 
     pub fn query(self: Session, statement: [:0]const u8, options: ExecOptions) SPIError!Rows {
         _ = try self.frame();
-        _ = try execImpl(statement, options);
-        return Rows.init(self);
+        return execImpl(Rows, self, statement, options);
     }
 
     pub fn queryTyped(self: Session, comptime T: type, statement: [:0]const u8, options: ExecOptions) SPIError!RowsOf(T) {
@@ -486,7 +493,7 @@ pub fn Plan(comptime Params: type) type {
         const Self = @This();
 
         pub fn query(self: *Self, params: Params, options: PlanOptions) !Rows {
-            return (try Impl.execute(self.*, self.session, params, options)).rows;
+            return Impl.execute(Rows, self.*, self.session, params, options);
         }
 
         pub fn queryTyped(self: *Self, comptime T: type, params: Params, options: PlanOptions) !RowsOf(T) {
@@ -495,7 +502,7 @@ pub fn Plan(comptime Params: type) type {
 
         /// Return the SPI command status (not a row count), as spi.exec does.
         pub fn exec(self: *Self, params: Params, options: PlanOptions) !isize {
-            return Impl.execIn(self.*, self.session, params, options);
+            return Impl.execute(isize, self.*, self.session, params, options);
         }
 
         pub fn cursor(self: *Self, params: Params, options: PlanOptions) !Cursor {
@@ -548,7 +555,7 @@ pub fn SavedPlan(comptime Params: type) type {
         const Self = @This();
 
         pub fn query(self: *Self, session: Session, params: Params, options: PlanOptions) !Rows {
-            return (try Impl.execute(self.*, session, params, options)).rows;
+            return Impl.execute(Rows, self.*, session, params, options);
         }
 
         pub fn queryTyped(self: *Self, session: Session, comptime T: type, params: Params, options: PlanOptions) !RowsOf(T) {
@@ -557,7 +564,7 @@ pub fn SavedPlan(comptime Params: type) type {
 
         /// Return the SPI command status (not a row count), as spi.exec does.
         pub fn exec(self: *Self, session: Session, params: Params, options: PlanOptions) !isize {
-            return Impl.execIn(self.*, session, params, options);
+            return Impl.execute(isize, self.*, session, params, options);
         }
 
         pub fn cursor(self: *Self, session: Session, params: Params, options: PlanOptions) !Cursor {
@@ -695,7 +702,7 @@ fn Prepared(comptime Params: type, comptime saved: bool) type {
             _ = try index(session);
         }
 
-        fn execute(self: anytype, session: Session, params: Params, options: PlanOptions) !struct { rows: Rows, status: c_int } {
+        fn execute(comptime Result: type, self: anytype, session: Session, params: Params, options: PlanOptions) !Result {
             const handle = try begin(self.serial, session, options);
             defer end(self.serial, session);
             try checkTypes(self, session);
@@ -710,15 +717,7 @@ fn Prepared(comptime Params: type, comptime saved: bool) type {
             // scratch: err.wrap restores its entry context after the call.
             const old = pg.MemoryContextSwitchTo(session.work);
             defer _ = pg.MemoryContextSwitchTo(old);
-            const status = try runCommand(pg.SPI_execute_plan, .{ handle, if (fields.len == 0) null else &bind.values, if (fields.len == 0) null else &bind.nulls, options.read_only, options.limit });
-            try checkStatus(status);
-            return .{ .rows = Rows.init(session), .status = status };
-        }
-
-        fn execIn(self: anytype, session: Session, params: Params, options: PlanOptions) !isize {
-            var result = try execute(self, session, params, options);
-            defer result.rows.deinit();
-            return @intCast(result.status);
+            return runResult(Result, session, pg.SPI_execute_plan, .{ handle, if (fields.len == 0) null else &bind.values, if (fields.len == 0) null else &bind.nulls, options.read_only, options.limit });
         }
 
         fn cursorIn(self: anytype, session: Session, params: Params, options: PlanOptions) !Cursor {
@@ -795,14 +794,14 @@ pub const Cursor = struct {
         link.busy = true;
         defer link.busy = false;
         if (count <= 0 or count >= std.math.maxInt(c_long)) return error.SPIInvalidCount;
-        if (link.portal == null) return error.SPIClosed;
+        const portal = try link.readyPortal();
         const amount: c_long = @intCast(if (self.remaining) |left| @min(left, count) else count);
         if (amount == 0) return .{ .row = -1, .spi_frame = .{ .destination = self.session.destination, .work = self.session.work, .processed = 0, .tuptable = null } };
         const old = pg.MemoryContextSwitchTo(self.session.work);
         defer _ = pg.MemoryContextSwitchTo(old);
-        try runCommand(pg.SPI_cursor_fetch, .{ link.portal, true, amount });
+        const batch = try runResult(Rows, self.session, pg.SPI_cursor_fetch, .{ portal, true, amount });
         if (self.remaining) |*left| left.* -= @intCast(pg.SPI_processed);
-        return Rows.init(self.session);
+        return batch;
     }
 
     pub fn close(self: *Cursor) !void {
@@ -861,26 +860,27 @@ pub const ScrollCursor = struct {
     inner: Cursor,
 
     pub fn fetch(self: *ScrollCursor, direction: CursorDirection) !Rows {
-        try self.navigate(pg.SPI_scroll_cursor_fetch, direction);
-        return Rows.init(self.inner.session);
+        return self.navigate(Rows, direction);
     }
 
     pub fn move(self: *ScrollCursor, direction: CursorDirection) !u64 {
-        try self.navigate(pg.SPI_scroll_cursor_move, direction);
-        return pg.SPI_processed;
+        return self.navigate(u64, direction);
     }
 
-    fn navigate(self: *ScrollCursor, comptime command: anytype, direction: CursorDirection) !void {
+    fn navigate(self: *ScrollCursor, comptime Result: type, direction: CursorDirection) !Result {
         const link = self.inner.link orelse return error.SPIClosed;
         _ = try self.inner.session.frame();
         try link.checkBusy();
         link.busy = true;
         defer link.busy = false;
         const native = try direction.native();
-        const portal = link.portal orelse return error.SPIClosed;
+        const portal = try link.readyPortal();
         const old = pg.MemoryContextSwitchTo(self.inner.session.work);
         defer _ = pg.MemoryContextSwitchTo(old);
-        try runCommand(command, .{ portal, native.direction, native.count });
+        const args = .{ portal, native.direction, native.count };
+        if (Result == Rows) return runResult(Rows, self.inner.session, pg.SPI_scroll_cursor_fetch, args);
+        try runCommand(pg.SPI_scroll_cursor_move, args);
+        return pg.SPI_processed;
     }
 
     pub fn close(self: *ScrollCursor) !void {
@@ -933,9 +933,9 @@ const HoldOwner = struct {
 
     const Command = union(enum) { fetch: CursorDirection, move: CursorDirection, close };
 
-    fn run(serial: u64, session: Session, command: Command) !void {
+    fn run(serial: u64, session: Session, command: Command) !?Rows {
         const owner = live.get(serial) orelse {
-            if (command == .close) return;
+            if (command == .close) return null;
             return error.SPIClosed;
         };
         try session.checkHold();
@@ -956,9 +956,11 @@ const HoldOwner = struct {
                 if (portal.*.status != pg.PORTAL_READY) return error.SPIClosed;
                 const native = try direction.native();
                 const args = .{ portal, native.direction, native.count };
-                if (command == .fetch) try runCommand(pg.SPI_scroll_cursor_fetch, args) else try runCommand(pg.SPI_scroll_cursor_move, args);
+                if (command == .fetch) return try runResult(Rows, session, pg.SPI_scroll_cursor_fetch, args);
+                try runCommand(pg.SPI_scroll_cursor_move, args);
             },
         }
+        return null;
     }
 };
 
@@ -969,12 +971,11 @@ pub const HoldCursor = struct {
 
     pub fn fetch(self: *HoldCursor, session: Session, count: i64) !Rows {
         if (count <= 0) return error.SPIInvalidCount;
-        try HoldOwner.run(self.serial, session, .{ .fetch = .{ .forward = @intCast(count) } });
-        return Rows.init(session);
+        return (try HoldOwner.run(self.serial, session, .{ .fetch = .{ .forward = @intCast(count) } })).?;
     }
 
     pub fn close(self: *HoldCursor, session: Session) !void {
-        try HoldOwner.run(self.serial, session, .close);
+        _ = try HoldOwner.run(self.serial, session, .close);
         self.serial = 0;
     }
 };
@@ -985,28 +986,37 @@ pub const HoldScrollCursor = struct {
     serial: u64,
 
     pub fn fetch(self: *HoldScrollCursor, session: Session, direction: CursorDirection) !Rows {
-        try HoldOwner.run(self.serial, session, .{ .fetch = direction });
-        return Rows.init(session);
+        return (try HoldOwner.run(self.serial, session, .{ .fetch = direction })).?;
     }
 
     pub fn move(self: *HoldScrollCursor, session: Session, direction: CursorDirection) !u64 {
-        try HoldOwner.run(self.serial, session, .{ .move = direction });
+        _ = try HoldOwner.run(self.serial, session, .{ .move = direction });
         return pg.SPI_processed;
     }
 
     pub fn close(self: *HoldScrollCursor, session: Session) !void {
-        try HoldOwner.run(self.serial, session, .close);
+        _ = try HoldOwner.run(self.serial, session, .close);
         self.serial = 0;
     }
 };
 
 pub fn exec(sql: [:0]const u8, options: ExecOptions) SPIError!isize {
-    const ret = try execImpl(sql, options);
-    if (pg.SPI_tuptable) |tt| pg.SPI_freetuptable(tt);
-    return @intCast(ret);
+    return execImpl(isize, null, sql, options);
 }
 
-fn execImpl(sql: [:0]const u8, options: ExecOptions) SPIError!c_int {
+// Reserve before executing a write or advancing a portal. A Zig allocation
+// failure cannot undo either. Status-only exec never transfers a batch.
+fn runResult(comptime Result: type, session: ?Session, comptime command: anytype, args: anytype) SPIError!Result {
+    const guard = if (Result == Rows and pg.IsSubTransaction()) try BatchGuard.create(session.?) else null;
+    errdefer if (guard) |unused| pg.pfree(unused);
+    const status = try runCommand(command, args);
+    if (@TypeOf(status) != void) try checkStatus(status);
+    if (Result == Rows) return Rows.init(session.?, guard);
+    if (pg.SPI_tuptable) |tt| pg.SPI_freetuptable(tt);
+    return @intCast(status);
+}
+
+fn execImpl(comptime Result: type, session: ?Session, sql: [:0]const u8, options: ExecOptions) SPIError!Result {
     // Legacy spi.exec does not pass through Session.frame().
     if (active_frame) |frame| try frame.checkReady();
     try checkStatement(sql);
@@ -1040,7 +1050,7 @@ fn execImpl(sql: [:0]const u8, options: ExecOptions) SPIError!c_int {
             break :blk buf.ptr;
         };
 
-        const status = try runCommand(pg.SPI_execute_with_args, .{
+        return runResult(Result, session, pg.SPI_execute_with_args, .{
             sql.ptr,
             @as(c_int, @intCast(n)),
             @constCast(args.types.ptr),
@@ -1049,13 +1059,8 @@ fn execImpl(sql: [:0]const u8, options: ExecOptions) SPIError!c_int {
             options.read_only,
             options.limit,
         });
-        try checkStatus(status);
-        return status;
-    } else {
-        const status = try runCommand(pg.SPI_execute, .{ sql.ptr, options.read_only, options.limit });
-        try checkStatus(status);
-        return status;
     }
+    return runResult(Result, session, pg.SPI_execute, .{ sql.ptr, options.read_only, options.limit });
 }
 
 inline fn scanProcessedFrame(frame: SPIFrame, row: usize, values: anytype) !void {
@@ -1138,11 +1143,18 @@ pub const Rows = struct {
     spi_frame: SPIFrame,
     scratch: ?mem.MemoryContextAllocator = null,
 
-    fn init(session: Session) Rows {
-        return .{
-            .row = -1,
-            .spi_frame = SPIFrame.get(session),
-        };
+    fn init(session: Session, reserved: ?*BatchGuard) Rows {
+        var frame = SPIFrame.get(session);
+        if (reserved) |guard| {
+            // AtEOSubXact_SPI may free the table without closing its session
+            // or portal. Track the native lifetime: RELEASE keeps the batch.
+            if (frame.tuptable) |table| {
+                guard.* = .{ .reset = .{ .func = BatchGuard.onReset, .arg = guard } };
+                pg.MemoryContextRegisterResetCallback(table.tuptabcxt, &guard.reset);
+                frame.guard = guard;
+            } else pg.pfree(guard);
+        }
+        return .{ .row = -1, .spi_frame = frame };
     }
 
     /// Transfer this batch to one owning iterator; deinitialize only that owner.
@@ -1157,10 +1169,16 @@ pub const Rows = struct {
     pub fn deinit(self: *Rows) void {
         if (self.scratch) |*scratch| scratch.deinit();
         self.scratch = null;
-        if (self.spi_frame.tuptable) |tt| {
+        if (self.spi_frame.liveTable()) |tt| {
             // SPI_freetuptable only searches the native top frame. While a
             // failed trigger is unwinding, abort owns its and outer tables.
             if (!transitionAbortPending()) pg.SPI_freetuptable(tt);
+        }
+        if (self.spi_frame.guard) |guard| {
+            // If cleanup is deferred to abort, its callback is still linked.
+            // The session owns that record until its context is released.
+            if (!guard.live) pg.pfree(guard);
+            self.spi_frame.guard = null;
         }
         self.spi_frame.tuptable = null;
         self.spi_frame.processed = 0;
@@ -1170,7 +1188,7 @@ pub const Rows = struct {
     pub fn next(self: *Rows) bool {
         if (self.scratch) |*scratch| scratch.reset();
         const next_idx = self.row + 1;
-        if (self.spi_frame.tuptable == null or next_idx >= self.spi_frame.processed) {
+        if (self.spi_frame.liveTable() == null or next_idx >= self.spi_frame.processed) {
             self.row = next_idx;
             return false;
         }
@@ -1183,8 +1201,10 @@ pub const Rows = struct {
         return convBinValue(T, self.spi_frame, @intCast(self.row), col);
     }
 
-    /// View valid until next() (including EOF) or deinit(). Detoast may allocate.
-    /// Keep Rows in place; it owns both the tuple table and borrowed scratch.
+    /// Views expire at next() (including EOF), deinit(), or rollback of the
+    /// subtransaction that owns this batch, whichever comes first. Use get()
+    /// before rollback to retain a copy in a surviving caller context.
+    /// Keep Rows in place. Detoasting may allocate in borrowed scratch.
     pub fn getBorrowed(self: *Rows, comptime T: type, col: c_int) !T {
         if (self.row < 0) return error.SPIInvalidRowIndex;
         const entry = try cell(T, self.spi_frame, @intCast(self.row), col);
@@ -1234,12 +1254,36 @@ pub fn RowsOf(comptime T: type) type {
     };
 }
 
+// Stable across iterator moves. The tuple context is a child of session.work.
+const BatchGuard = struct {
+    live: bool = true,
+    reset: pg.MemoryContextCallback,
+
+    fn create(session: Session) error{OutOfMemory}!*BatchGuard {
+        const root = @import("root");
+        if (@hasDecl(root, "pgzx_test_fail_batch_guard") and root.pgzx_test_fail_batch_guard) return error.OutOfMemory;
+        var bound = mem.MemoryContextAllocator.init(session.work, .{});
+        return bound.allocator().create(BatchGuard);
+    }
+
+    fn onReset(arg: ?*anyopaque) callconv(.c) void {
+        const self: *BatchGuard = @ptrCast(@alignCast(arg));
+        self.live = false;
+    }
+};
+
 // Captured SPI state for a Session's current execution frame.
 const SPIFrame = struct {
     destination: pg.MemoryContext,
     work: pg.MemoryContext,
     processed: u64,
     tuptable: ?*pg.SPITupleTable,
+    guard: ?*BatchGuard = null,
+
+    fn liveTable(self: SPIFrame) ?*pg.SPITupleTable {
+        if (self.guard) |guard| if (!guard.live) return null;
+        return self.tuptable;
+    }
 
     inline fn get(session: Session) SPIFrame {
         return .{
@@ -1257,7 +1301,7 @@ const Cell = struct {
 };
 
 fn cell(comptime T: type, frame: SPIFrame, row: usize, col: c_int) !Cell {
-    const table = frame.tuptable orelse return error.SPIInvalidRowIndex;
+    const table = frame.liveTable() orelse return error.SPIInvalidRowIndex;
     if (row >= frame.processed) return error.SPIInvalidRowIndex;
     if (col < 1) return error.SPINoAttribute;
 

@@ -1,6 +1,8 @@
 My Extension
 ============
 
+*Template adapted by the spa-28/pgzx maintainers from xataio/pgzx.*
+
 ## Development
 
 The starter requires Zig 0.17.1 or newer and pgzx with `PGRegressOptions.output_dir`. The shell follows the selected pgzx flake's default PostgreSQL version (currently PostgreSQL 18).

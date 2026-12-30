@@ -138,6 +138,12 @@ pub fn aggregate(comptime name: []const u8, comptime step_symbol: []const u8, co
     if (options.step.strict and options.initial == null and
         (S.inputs.len == 0 or !S.state.sameType(S.inputs[0])))
         @compileError("pgzx.sql.ddl: STRICT aggregate without initial requires a first input matching its state type");
+    if (options.initial == null) {
+        if (!S.state.nullable and !options.step.strict)
+            @compileError("pgzx.sql.ddl: aggregate step requires optional state or STRICT without initial");
+        if (!S.final.inputs[0].nullable and !options.final.strict)
+            @compileError("pgzx.sql.ddl: aggregate final requires optional state or STRICT without initial");
+    }
     return struct {
         pub const kind = Kind.aggregate;
         pub const sql_name: Name = .{ .name = name };

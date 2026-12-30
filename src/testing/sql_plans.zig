@@ -143,6 +143,140 @@ pub fn testCursorBatchOwnershipNestedFramesAndFinish() !void {
     try std.testing.expectError(error.SPIClosed, p.query(.{ .label = "late" }, .{}));
 }
 
+pub fn testSubtransactionBatchReservation() !void {
+    const root = @import("root");
+    const s = try pgzx.spi.connect();
+    defer pgzx.spi.finish();
+    const Empty = struct {};
+    const select = "SELECT i FROM generate_series(1,3) i";
+    var plan = try s.prepare(Empty, select);
+    defer plan.close() catch {};
+    var cursor = try plan.cursor(.{}, .{ .limit = 1 });
+    defer cursor.close() catch {};
+    var scroll_plan = try s.prepareScroll(Empty, select);
+    defer scroll_plan.close() catch {};
+    var scroll = try scroll_plan.cursor(.{}, .{});
+    defer scroll.close() catch {};
+    var hold = try s.openHold(Empty, select, .{});
+    defer hold.close(s) catch {};
+    var both = try s.openHoldScroll(Empty, select, .{});
+    defer both.close(s) catch {};
+    _ = try pgzx.spi.exec("CREATE TEMP TABLE pgzx_guard(n int) ON COMMIT DROP", .{});
+    const insert = "INSERT INTO pgzx_guard VALUES (1) RETURNING n";
+    var write = try s.prepare(Empty, insert);
+    defer write.close() catch {};
+
+    const ctx = pg.CurrentMemoryContext;
+    const owner = pg.CurrentResourceOwner;
+    try pgzx.err.wrap(pg.BeginInternalSubTransaction, .{null});
+    defer {
+        _ = pg.MemoryContextSwitchTo(ctx);
+        pg.RollbackAndReleaseCurrentSubTransaction();
+        pg.CurrentResourceOwner = owner;
+    }
+    {
+        root.pgzx_test_fail_batch_guard = true;
+        defer root.pgzx_test_fail_batch_guard = false;
+        try std.testing.expectError(error.OutOfMemory, cursor.fetch(1));
+        try std.testing.expectError(error.OutOfMemory, scroll.fetch(.{ .forward = 1 }));
+        try std.testing.expectError(error.OutOfMemory, hold.fetch(s, 1));
+        try std.testing.expectError(error.OutOfMemory, both.fetch(s, .{ .forward = 1 }));
+        try std.testing.expectError(error.OutOfMemory, s.query(insert, .{}));
+        try std.testing.expectError(error.OutOfMemory, write.query(.{}, .{}));
+    }
+    var count = try s.queryTyped(i64, "SELECT count(*) FROM pgzx_guard", .{});
+    defer count.deinit();
+    try std.testing.expectEqual(0, (try count.next()).?);
+    try expectFirst(try cursor.fetch(1));
+    try expectFirst(try scroll.fetch(.{ .forward = 1 }));
+    try expectFirst(try hold.fetch(s, 1));
+    try expectFirst(try both.fetch(s, .{ .forward = 1 }));
+
+    // Discarding a result, moving, and hitting the limit need no reservation.
+    {
+        root.pgzx_test_fail_batch_guard = true;
+        defer root.pgzx_test_fail_batch_guard = false;
+        var empty = try cursor.fetch(1);
+        defer empty.deinit();
+        try std.testing.expect(!empty.next());
+        try std.testing.expectEqual(2, try scroll.move(.forward_all));
+        try std.testing.expectEqual(2, try both.move(s, .forward_all));
+        try std.testing.expectEqual(pg.SPI_OK_INSERT_RETURNING, try write.exec(.{}, .{}));
+        var saved = try write.keep();
+        defer saved.close() catch {};
+        try std.testing.expectError(error.OutOfMemory, saved.query(s, .{}, .{}));
+        try std.testing.expectEqual(pg.SPI_OK_INSERT_RETURNING, try saved.exec(s, .{}, .{}));
+    }
+    var no_rows = try s.query("UPDATE pgzx_guard SET n = 2", .{});
+    defer no_rows.deinit();
+    try std.testing.expect(!no_rows.next());
+    var after = try s.queryTyped(i64, "SELECT count(*) FROM pgzx_guard", .{});
+    defer after.deinit();
+    try std.testing.expectEqual(2, (try after.next()).?);
+}
+
+fn expectFirst(batch: pgzx.spi.Rows) !void {
+    var rows = batch.typed(i32);
+    defer rows.deinit();
+    try std.testing.expectEqual(1, (try rows.next()) orelse return error.MissingFirstRow);
+}
+
+pub fn testSubtransactionBatchLifetime() !void {
+    const s = try pgzx.spi.connect();
+    defer pgzx.spi.finish();
+    var plan = try s.prepare(struct {}, "SELECT i FROM generate_series(1,6) i");
+    defer plan.close() catch {};
+    var cursor = try plan.cursor(.{}, .{});
+    defer cursor.close() catch {};
+    var outer = try cursor.fetch(1);
+    defer outer.deinit();
+    for ([_]bool{ true, false }) |abort| {
+        var batch: pgzx.spi.Rows = undefined;
+        var query: pgzx.spi.Rows = undefined;
+        var copy: []const u8 = undefined;
+        {
+            const ctx = pg.CurrentMemoryContext;
+            const owner = pg.CurrentResourceOwner;
+            try pgzx.err.wrap(pg.BeginInternalSubTransaction, .{null});
+            defer {
+                _ = pg.MemoryContextSwitchTo(ctx);
+                if (abort) pg.RollbackAndReleaseCurrentSubTransaction() else pg.ReleaseCurrentSubTransaction();
+                pg.CurrentResourceOwner = owner;
+            }
+            batch = try cursor.fetch(2);
+            query = try s.query("SELECT 42::int, 'kept'::text FROM generate_series(1,2)", .{});
+            try std.testing.expect(query.next());
+            try std.testing.expectEqualStrings("kept", try query.getBorrowed([]const u8, 2));
+            copy = try query.get([]const u8, 2);
+            try std.testing.expect(batch.next());
+            try std.testing.expectEqual(if (abort) @as(i32, 2) else 4, try batch.get(i32, 1));
+        }
+        if (abort) {
+            // next() only checks iterator state. Never try to decode or free a
+            // stale native table if invalidation itself has regressed.
+            if (query.next()) return error.QuerySurvivedRollback;
+            if (batch.next()) return error.BatchSurvivedRollback;
+            try std.testing.expectError(error.SPIInvalidRowIndex, batch.get(i32, 1));
+            try std.testing.expectError(error.SPIInvalidRowIndex, batch.getBorrowed(i32, 1));
+        } else {
+            try std.testing.expect(query.next());
+            try std.testing.expectEqual(42, try query.get(i32, 1));
+            try std.testing.expect(batch.next());
+            try std.testing.expectEqual(5, try batch.get(i32, 1));
+        }
+        var fresh = try s.query("SELECT 9::int", .{});
+        defer fresh.deinit();
+        query.deinit();
+        batch.deinit();
+        // Only the caller-owned copy is safe to retain across rollback.
+        try std.testing.expectEqualStrings("kept", copy);
+        try std.testing.expect(fresh.next());
+        try std.testing.expectEqual(9, try fresh.get(i32, 1));
+    }
+    try std.testing.expect(outer.next());
+    try std.testing.expectEqual(1, try outer.get(i32, 1));
+}
+
 pub fn testSessionFinishClosesForgottenPortalsAndRejectsStaleHandles() !void {
     const outer = try pgzx.spi.connect();
     defer pgzx.spi.finish();

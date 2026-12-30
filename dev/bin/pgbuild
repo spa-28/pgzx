@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Modified by the spa-28/pgzx maintainers from xataio/pgzx.
 
 # Script to fetch and build postgres from source.
 #

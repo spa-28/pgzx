@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Modified by the spa-28/pgzx maintainers from xataio/pgzx.
 
 set -e
 set -x
@@ -53,7 +54,7 @@ if [ -z "$PG_CONFIG" ]; then
 fi
 
 rootdir=${PRJ_ROOT:-$(git rev-parse --show-toplevel)}
-outdir=${1:-$rootdir/out}
+outdir=$(realpath -ms -- "${1:-$rootdir/out}")
 
 postgres_major_version=$("$PG_CONFIG" --version | awk '{print $2}' | sed 's/\..*$//')
 new_install_dir=$outdir/$postgres_major_version
@@ -73,21 +74,32 @@ find_entries() (
 	fi
 )
 
+# Materialize parents before children; never write through an old alias.
+prepare_target_dir() {
+	if [[ -L $1 ]]; then
+		rm -- "$1" || return 1
+	fi
+	mkdir -p -- "$1" && chmod u+w -- "$1"
+}
+
 prepare_target_dirs() {
-	local dest_dir=$1 src_dir=$2 target
-	# Do not write through earlier destination symlinks.
+	local dest_dir=$1 src_dir=$2
 	find_entries d "$src_dir" "${3:-}" | while IFS= read -r -d '' dir; do
-		target="$dest_dir${dir:+/$dir}"
-		if [ -L "$target" ]; then
-			rm "$target" || return 1
-		fi
-		mkdir -p "$target" && chmod u+w "$target" || return 1
+		prepare_target_dir "$dest_dir${dir:+/$dir}" || return 1
 	done
 }
 
 copy_symlink() {
-	if [ -L "$2" ] || [ ! -e "$2" ]; then
-		ln -sfn "$(realpath "$1")" "$2"
+	local target sibling
+	if [[ -L $2 || ! -e $2 ]]; then
+		target=$(realpath -- "$1") || return 1
+		# Keep linker names such as libpq.so relative to the copied library.
+		# External aliases and directory links still refer to the SDK.
+		sibling=${1%/*}/${target##*/}
+		if [[ -f $target && ! -L $sibling && $target -ef $sibling ]]; then
+			target=${target##*/}
+		fi
+		ln -sfn -- "$target" "$2"
 	fi
 }
 
@@ -128,50 +140,119 @@ cp_recursive() {
 	done
 }
 
-mkdir -p "$new_install_dir"
+# Keep the lexical path: following SDK symlinks would change the suffix
+# PostgreSQL matches against its compiled-in paths (make_relative_path).
+sdk_dir() {
+	local path
+	path=$("$PG_CONFIG" "$1") || return 1
+	[[ $path == /* ]] || return 1
+	realpath -ms -- "$path"
+}
 
-# copy bin
-mkdir -p "$new_install_dir/bin"
-cp_direct_files "$new_install_dir/bin" "$("$PG_CONFIG" --bindir)"
+# A previous pglocal may expose a build-only bin facade. Copy the native
+# executables rather than linking a second installation back to the first.
+bindir=$(PGZX_PGLOCAL=1 sdk_dir --bindir)
+prefix=$(dirname -- "$bindir")
+sharedir=$(sdk_dir --sharedir)
+pkglibdir=$(sdk_dir --pkglibdir)
+libdir=$(sdk_dir --libdir)
+localedir=$(sdk_dir --localedir)
+includedir=$(sdk_dir --includedir)
+pkgincludedir=$(sdk_dir --pkgincludedir)
+server_headers=$(sdk_dir --includedir-server)
 
-# copy headers from include dir
-mkdir -p "$new_install_dir/include"
-mkdir -p "$new_install_dir/include/server"
-(
-	"$PG_CONFIG" --includedir
-	"$PG_CONFIG" --pkgincludedir
-) | sort -u | while read -r dir; do
-	cp_direct_files "$new_install_dir/include" "$dir"
-done
-cp_recursive "$new_install_dir/include/server" "$("$PG_CONFIG" --includedir-server)"
-
-# In nix the actual lib directory reported by pg_config is overwritten.
-# We check if the lib directory derived from the bindir exists and if that directory
-# differs from the libdir reported by pg_config. If they differ must copy those files
-# to ensure we have a complete local installation including pgxs based tooling.
-pg_derived_libdir=$(realpath "$("$PG_CONFIG" --bindir)/../lib")
-if [ -d "$pg_derived_libdir" ]; then
-	if [ "$(realpath "$("$PG_CONFIG" --libdir)")" != "$pg_derived_libdir" ]; then
-		cp_recursive "$new_install_dir/lib" "$pg_derived_libdir"
+# Debian's bin/ is under lib/postgresql/<major>, while share/ is under
+# the common prefix. Nix outputs are independent, not a relocatable tree.
+layout_root=$prefix
+if [[ $prefix != /nix/store/* ]]; then
+	while [[ $layout_root != / && $sharedir != "$layout_root/"* ]]; do
+		layout_root=$(dirname -- "$layout_root")
+	done
+	if [[ $layout_root == / ]]; then
+		printf 'Cannot relocate unrelated PostgreSQL paths: %s and %s\n' "$bindir" "$sharedir" >&2
+		exit 1
 	fi
 fi
 
-# copy from libdirs reporter by pg_config
-(
-	"$PG_CONFIG" --libdir
-	"$PG_CONFIG" --pkglibdir
-) | sort -u | while read -r dir; do
-	cp_direct_files "$new_install_dir/lib" "$dir"
-done
-cp_recursive "$new_install_dir/lib/bitcode" "$("$PG_CONFIG" --pkglibdir)/bitcode"
-cp_recursive "$new_install_dir/lib/pkgconfig" "$("$PG_CONFIG" --pkglibdir)/pkgconfig"
-cp_recursive "$new_install_dir/lib/postgresql" "$("$PG_CONFIG" --pkglibdir)/postgresql"
+# Materialize each component before descending. Paths in a separate SDK
+# output use the conventional local fallback supplied by the caller.
+target_dir() {
+	local relative=$2 target=$new_install_dir component
+	if [[ $1 == "$layout_root/"* ]]; then relative=${1#"$layout_root/"}; fi
+	while [[ -n $relative ]]; do
+		component=${relative%%/*}
+		target=$target/$component
+		prepare_target_dir "$target" || return 1
+		if [[ $relative == "$component" ]]; then break; fi
+		relative=${relative#*/}
+	done
+	printf '%s\n' "$target"
+}
 
-# copy locale
-cp_recursive "$new_install_dir/share/locale" "$("$PG_CONFIG" --localedir)"
+mkdir -p "$new_install_dir"
+bin=$(target_dir "$bindir" bin)
+cp_direct_files "$bin" "$bindir"
+if [[ $bin != "$new_install_dir/bin" ]]; then
+	# PostgreSQL needs the physical bin suffix, but Zig computes install paths
+	# relative to --bindir/.., which must be the PG_HOME selected by pguse.
+	front=$new_install_dir/bin
+	prepare_target_dir "$front"
+	for program in "$bin"/*; do
+		name=${program##*/}
+		if [[ $name == pg_config ]]; then name=pg_config.native; fi
+		ln -sfnT -- "../${program#"$new_install_dir/"}" "$front/$name"
+	done
+	if [[ -x $front/pg_config.native ]]; then
+		rm -f -- "$front/pg_config"
+		cat >"$front/pg_config" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+bin=$(dirname -- "$(realpath -- "$0")")
+if [[ $# == 1 && $1 == --bindir && ${PGZX_PGLOCAL:-0} != 1 ]]; then
+	printf '%s\n' "$bin"
+else
+	exec "$bin/pg_config.native" "$@"
+fi
+EOF
+		chmod +x "$front/pg_config"
+	fi
+fi
 
-# The extension directory must be a local, writable copy for extension installation.
-cp_recursive "$new_install_dir/share/postgresql" "$("$PG_CONFIG" --sharedir)" extension
+include=$(target_dir "$includedir" include)
+cp_direct_files "$include" "$includedir"
+if [[ $server_headers == "$layout_root/include/postgresql/server" ]]; then
+	# Keep sibling package headers even when postgresql/ was a directory link.
+	headers=$(target_dir "${server_headers%/server}" include/postgresql)
+	cp_recursive "$headers" "${server_headers%/server}" server
+else
+	if [[ $pkgincludedir != "$includedir" ]]; then
+		pkginclude=$(target_dir "$pkgincludedir" include)
+		cp_direct_files "$pkginclude" "$pkgincludedir"
+	fi
+	headers=$(target_dir "$server_headers" include/server)
+	cp_recursive "$headers" "$server_headers"
+fi
+
+# Preserve pgxs and the server's own libraries when Nix splits libpq out.
+if [[ -d $prefix/lib && $prefix/lib != "$libdir" && $prefix/lib != "$pkglibdir" ]]; then
+	derived=$(target_dir "$prefix/lib" lib)
+	cp_recursive "$derived" "$prefix/lib"
+fi
+lib=$(target_dir "$libdir" lib)
+cp_direct_files "$lib" "$libdir"
+modules=$(target_dir "$pkglibdir" lib)
+if [[ $pkglibdir != "$libdir" ]]; then
+	cp_recursive "$modules" "$pkglibdir"
+else
+	for subdir in bitcode pkgconfig postgresql pgxs; do
+		cp_recursive "$modules/$subdir" "$pkglibdir/$subdir"
+	done
+fi
+
+locale=$(target_dir "$localedir" share/locale)
+cp_recursive "$locale" "$localedir"
+share=$(target_dir "$sharedir" share/postgresql)
+cp_recursive "$share" "$sharedir" extension
 
 chmod -R +w "$new_install_dir"
 

@@ -1,3 +1,4 @@
+// Modified by the spa-28/pgzx maintainers from xataio/pgzx.
 // C API surface translated at build time (zig 0.15+: @cImport is gone).
 // Kept in sync with the old src/pgzx/c.zig include list.
 #include "postgres.h"

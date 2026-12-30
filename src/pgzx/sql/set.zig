@@ -44,8 +44,75 @@ pub fn expandedType(comptime T: type) type {
     return void;
 }
 
+// Physical result representation is determined by pg_proc and the native call
+// descriptor, not by the number of Zig fields or expectedDesc alone.
+pub const Layout = struct {
+    result_oid: pg.Oid,
+    descriptor: pg.TupleDesc,
+    expanded: bool,
+    tuple: bool,
+
+    fn checkDescriptor(self: Layout, comptime T: type, desc: pg.TupleDesc) !void {
+        const E = comptime expandedType(T);
+        if (comptime E != void) {
+            if (self.expanded) return validateDescriptor(E.RowType, desc);
+        }
+        if (self.tuple or desc != null) try validateDescriptor(T, desc);
+    }
+
+    pub fn validate(self: Layout, comptime T: type) !void {
+        const E = comptime expandedType(T);
+        if (comptime E != void) {
+            if (self.expanded and self.result_oid != try codec.resolve(E)) return error.SqlTypeMismatch;
+        }
+        if (comptime codec.describe(T)) |d| {
+            if (self.result_oid != try d.resolve()) return error.SqlTypeMismatch;
+        } else if (!self.tuple) {
+            const outputs = comptime columns(T);
+            if (outputs.len != 1 or self.result_oid != try outputs[0].resolve()) return error.SqlTypeMismatch;
+        }
+        // Compare current nested identities with the held physical OIDs, even
+        // for NULL and before touching borrowed fields.
+        try self.checkDescriptor(T, self.descriptor);
+    }
+
+    pub fn validateCurrent(self: Layout, comptime T: type, fcinfo: pg.FunctionCallInfo, nested: *const codec.NestedOids(T)) !void {
+        try self.validate(T);
+        try nested.validate();
+        // A positional row has no named codec for its SQL result type. Recheck
+        // the live native descriptor, not just the executor's original copy.
+        if (self.tuple and self.result_oid != pg.RECORDOID)
+            _ = try Layout.forCall(T, fcinfo, self.result_oid);
+    }
+
+    pub fn forCall(comptime T: type, fcinfo: pg.FunctionCallInfo, result_oid: pg.Oid) !Layout {
+        var desc: pg.TupleDesc = null;
+        const kind = try err.wrap(pg.get_call_result_type, .{ fcinfo, @as([*c]pg.Oid, null), &desc });
+        var layout = Layout{ .result_oid = result_oid, .descriptor = desc, .expanded = false, .tuple = false };
+        const E = comptime expandedType(T);
+        if (comptime E != void) {
+            layout.expanded = result_oid == try codec.resolve(E);
+        }
+        if (layout.expanded) {
+            if (kind != pg.TYPEFUNC_COMPOSITE) return error.SqlTypeMismatch;
+        } else if (comptime codec.describe(T) != null) {
+            if (kind != pg.TYPEFUNC_SCALAR) return error.SqlTypeMismatch;
+        } else {
+            if (kind == pg.TYPEFUNC_COMPOSITE) {
+                layout.tuple = true;
+            } else if (kind != pg.TYPEFUNC_SCALAR) return error.SqlTypeMismatch;
+        }
+        try layout.validate(T);
+        const result: *pg.ReturnSetInfo = @ptrCast(@alignCast(fcinfo.*.resultinfo));
+        if (result.expectedDesc != null) try layout.checkDescriptor(T, result.expectedDesc);
+        return layout;
+    }
+};
+
 /// Materialized output sink, valid only during its setFunction callback.
 /// put copies each value into the per-query tuplestore before returning.
+/// An expanded composite must be present: only its fields have NULL flags.
+/// Use a stream to return SQL NULL as a whole composite in a target list.
 /// Callback-owned allocations are not per-row scratch; manage those normally.
 pub fn SetOf(comptime T: type) type {
     const descriptors = comptime columns(T);
@@ -53,57 +120,64 @@ pub fn SetOf(comptime T: type) type {
         pub const Row = T;
         const Self = @This();
         store: ?*pg.Tuplestorestate,
-        descriptor: pg.TupleDesc,
         scratch: pg.MemoryContext,
-        expanded: bool,
-        result_oid: pg.Oid,
+        fcinfo: pg.FunctionCallInfo,
+        layout: Layout,
+        nested: codec.NestedOids(T),
+        checked_command: pg.CommandId,
+        checked_subxid: pg.SubTransactionId,
+
+        // A subabort can undo DDL without advancing the command counter.
+        // Reuse a validation only within the same command and subtransaction.
+        fn validateIfChanged(self: *Self) !void {
+            const current = pg.GetCurrentCommandId(false);
+            const subxid = pg.GetCurrentSubTransactionId();
+            if (current == self.checked_command and subxid == self.checked_subxid) return;
+            try self.layout.validateCurrent(T, self.fcinfo, &self.nested);
+            self.checked_command = current;
+            self.checked_subxid = subxid;
+        }
 
         pub fn put(self: *Self, value: T) !void {
+            const old = pg.MemoryContextSwitchTo(self.scratch);
+            defer _ = pg.MemoryContextSwitchTo(old);
+            defer pg.MemoryContextReset(self.scratch);
+            try self.validateIfChanged();
             const E = comptime expandedType(T);
             if (comptime E != void) {
-                if (self.expanded) {
-                    // As with scalar encode, revalidate before NULL or fields:
-                    // callback-side DDL can invalidate the named layout.
-                    if (try codec.resolve(E) != self.result_oid) return error.SqlTypeMismatch;
-                    try validateDescriptor(E.RowType, self.descriptor);
+                if (self.layout.expanded) {
                     const composite: ?E = if (comptime codec.describe(T) != null) value else @field(value, @typeInfo(T).@"struct".field_names[0]);
-                    if (composite) |v| {
-                        if (v.origin == .borrowed) return error.BorrowedResult;
-                        return self.putRow(E.RowType, v.value);
-                    }
-                    return self.putRow(E.RowType, null);
+                    const v = composite orelse return error.UnexpectedNullValue;
+                    if (v.origin == .borrowed) return error.BorrowedResult;
+                    return self.putRow(E.RowType, v.value);
                 }
             }
             if (comptime codec.describe(T) == null) {
                 return self.putRow(T, value);
             } else {
-                const old = pg.MemoryContextSwitchTo(self.scratch);
-                defer _ = pg.MemoryContextSwitchTo(old);
-                defer pg.MemoryContextReset(self.scratch);
-                var values: [descriptors.len]pg.Datum = undefined;
-                var nulls: [descriptors.len]bool = undefined;
-                const nd = try codec.encode(T, value, try columnOid(self.descriptor, 1), self.scratch);
-                values[0] = nd.value;
-                nulls[0] = nd.isnull;
-                try err.wrap(pg.tuplestore_putvalues, .{ self.store, self.descriptor, &values, &nulls });
+                const nd = try self.encodeField(T, value, 1);
+                var values: [descriptors.len]pg.Datum = .{nd.value};
+                var nulls: [descriptors.len]bool = .{nd.isnull};
+                try err.wrap(pg.tuplestore_putvalues, .{ self.store, self.layout.descriptor, &values, &nulls });
             }
         }
 
-        fn putRow(self: *Self, comptime R: type, row: ?R) !void {
-            const old = pg.MemoryContextSwitchTo(self.scratch);
-            defer _ = pg.MemoryContextSwitchTo(old);
-            defer pg.MemoryContextReset(self.scratch);
+        fn encodeField(self: *Self, comptime F: type, value: F, column: c_int) !pg.NullableDatum {
+            const nd = try codec.encode(F, value, try columnOid(self.layout.descriptor, column), self.scratch);
+            if (comptime codec.hasCustomCodec(F)) try self.validateIfChanged();
+            return nd;
+        }
+
+        fn putRow(self: *Self, comptime R: type, row: R) !void {
             const info = @typeInfo(R).@"struct";
-            var values: [info.field_names.len]pg.Datum = @splat(0);
-            var nulls: [info.field_names.len]bool = @splat(true);
-            if (row) |r| {
-                inline for (info.field_names, info.field_types, 0..) |name, F, i| {
-                    const nd = try codec.encode(F, @field(r, name), try columnOid(self.descriptor, @intCast(i + 1)), self.scratch);
-                    values[i] = nd.value;
-                    nulls[i] = nd.isnull;
-                }
+            var values: [info.field_names.len]pg.Datum = undefined;
+            var nulls: [info.field_names.len]bool = undefined;
+            inline for (info.field_names, info.field_types, 0..) |name, F, i| {
+                const nd = try self.encodeField(F, @field(row, name), @intCast(i + 1));
+                values[i] = nd.value;
+                nulls[i] = nd.isnull;
             }
-            try err.wrap(pg.tuplestore_putvalues, .{ self.store, self.descriptor, &values, &nulls });
+            try err.wrap(pg.tuplestore_putvalues, .{ self.store, self.layout.descriptor, &values, &nulls });
         }
     };
 }
@@ -189,38 +263,25 @@ pub fn invoke(comptime callback: anytype, fcinfo: pg.FunctionCallInfo) !void {
         result.allowedModes & pg.SFRM_Materialize == 0) return error.SqlSetContext;
 
     const T = S.SinkType.Row;
-    const E = comptime expandedType(T);
-    var expanded = false;
-    if (comptime E != void) {
-        if (declared.result_oid == try codec.resolve(E)) {
-            try validateDescriptor(E.RowType, result.expectedDesc);
-            expanded = true;
-        }
-    }
-    if (!expanded) {
-        try validateDescriptor(T, result.expectedDesc);
-        if (comptime codec.describe(T)) |d| {
-            if (declared.result_oid != try d.resolve()) return error.SqlTypeMismatch;
-        } else {
-            var descriptor: pg.TupleDesc = null;
-            const kind = try err.wrap(pg.get_call_result_type, .{ fcinfo, @as([*c]pg.Oid, null), &descriptor });
-            if (kind == pg.TYPEFUNC_COMPOSITE) {
-                try validateDescriptor(T, descriptor);
-            } else {
-                // PostgreSQL classifies a one-column RETURNS TABLE as scalar.
-                const descriptors = comptime columns(T);
-                if (kind != pg.TYPEFUNC_SCALAR or descriptors.len != 1 or declared.result_oid != try descriptors[0].resolve())
-                    return error.SqlTypeMismatch;
-            }
-        }
-    }
+    const layout = try Layout.forCall(T, fcinfo, declared.result_oid);
     var scratch = try mem.createAllocSetContext("pgzx set row", .{ .parent = pg.CurrentMemoryContext });
     defer scratch.deinit();
-    var sink = S.SinkType{ .store = null, .descriptor = null, .scratch = scratch.ctx, .expanded = expanded, .result_oid = declared.result_oid };
+    var sink = S.SinkType{
+        .store = null,
+        .scratch = scratch.ctx,
+        .fcinfo = fcinfo,
+        .layout = layout,
+        .nested = try codec.NestedOids(T).capture(),
+        .checked_command = pg.GetCurrentCommandId(false),
+        .checked_subxid = pg.GetCurrentSubTransactionId(),
+    };
     // Decode/validate all SQL inputs before initializing output or calling Zig.
     const call_args = try function.decodeArguments(callback, fcinfo, declared.input_oids, &sink, .argument);
+    try sink.validateIfChanged();
     try err.wrap(pg.InitMaterializedSRF, .{ fcinfo, @as(pg.uint32, pg.MAT_SRF_USE_EXPECTED_DESC | pg.MAT_SRF_BLESS) });
     sink.store = result.setResult;
-    sink.descriptor = result.setDesc;
+    sink.layout.descriptor = result.setDesc;
     try function.callChecked(void, callback, call_args);
+    // A callback can run DDL after its last put, or return no rows at all.
+    try sink.layout.validateCurrent(T, fcinfo, &sink.nested);
 }

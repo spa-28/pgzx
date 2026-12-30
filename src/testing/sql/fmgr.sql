@@ -817,9 +817,9 @@ DO $$ DECLARE got integer[]; BEGIN
   WITH inserted AS (INSERT INTO pgzx_trigger_rows VALUES(4),(-1) RETURNING v) SELECT array_agg(v) INTO got FROM inserted;
   IF got IS DISTINCT FROM ARRAY[5] THEN RAISE EXCEPTION 'INSERT modification/skip differs'; END IF;
   WITH updated AS (UPDATE pgzx_trigger_rows SET v=-1 RETURNING v) SELECT array_agg(v) INTO got FROM updated;
-  IF got IS NOT NULL OR (SELECT v FROM pgzx_trigger_rows) <> 5 THEN RAISE EXCEPTION 'UPDATE skip differs'; END IF;
+  IF got IS NOT NULL OR (SELECT v FROM pgzx_trigger_rows) IS DISTINCT FROM 5 THEN RAISE EXCEPTION 'UPDATE skip differs'; END IF;
   UPDATE pgzx_trigger_rows SET v=20;
-  IF (SELECT v FROM pgzx_trigger_rows) <> 21 THEN RAISE EXCEPTION 'UPDATE replacement differs'; END IF;
+  IF (SELECT v FROM pgzx_trigger_rows) IS DISTINCT FROM 21 THEN RAISE EXCEPTION 'UPDATE replacement differs'; END IF;
 END $$;
 CREATE TABLE pgzx_trigger_nullable(v integer);
 CREATE TRIGGER unchanged BEFORE INSERT ON pgzx_trigger_nullable FOR EACH ROW EXECUTE FUNCTION pgzx_trigger_proceed();
@@ -1157,7 +1157,7 @@ BEGIN
      OR (SELECT count(*) FROM pgzx_composite_empty()) <> 0
      OR (SELECT count(*) FROM (SELECT pgzx_composite_set(ROW(7,'first')) p) r WHERE (p).n IN (7,9)) <> 2
      OR (SELECT pair::text FROM pgzx_composite_field(ROW(NULL,NULL)) WHERE ordinal=1) IS DISTINCT FROM '(,)'
-     OR (SELECT pair::text FROM pgzx_composite_field(ROW(7,'first')) WHERE ordinal=2) IS DISTINCT FROM NULL::text
+     OR (SELECT array_agg(pair::text) FROM pgzx_composite_field(ROW(7,'first')) WHERE ordinal=2) IS DISTINCT FROM ARRAY[NULL]::text[]
      OR (SELECT n FROM pgzx_composite_one_field(ROW(7,'first'))) IS DISTINCT FROM 7
      OR (SELECT array_agg(pair::text ORDER BY pair::text) FROM pgzx_composite_nested_changed(false))
           IS DISTINCT FROM ARRAY['(7,first)',NULL]::text[]
