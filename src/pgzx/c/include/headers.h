@@ -235,6 +235,22 @@ extern TypeFuncClass get_call_result_type(FunctionCallInfo fcinfo,
 extern void InitMaterializedSRF(FunctionCallInfo fcinfo, uint32 flags);
 #endif
 
+/* SDK-derived bounds, before any command tag name lookup. */
+extern bool pgzx_command_tag_valid(CommandTag tag);
+
+/* Group memory for checked mutable aggregate roles, never serial/deserial. */
+extern MemoryContext pgzx_aggregate_context(FunctionCallInfo fcinfo);
+extern MemoryContext pgzx_window_context(FunctionCallInfo fcinfo);
+
+/* Native ValuePerCall protocol, without exposing FuncCallContext to translate-c. */
+extern bool pgzx_stream_check(FunctionCallInfo fcinfo);
+extern MemoryContext pgzx_stream_init(FunctionCallInfo fcinfo, void **state);
+extern void pgzx_stream_store(FunctionCallInfo fcinfo, void *state);
+extern void pgzx_stream_step(FunctionCallInfo fcinfo, bool done);
+extern TupleDesc pgzx_tuple_copy(TupleDesc desc);
+extern Datum pgzx_tuple_form(TupleDesc desc, const Datum *values,
+                             const bool *nulls);
+
 /* Physical one-based attribute access. False means absent (outputs unchanged);
  * a dropped attribute is present but returns InvalidOid. No allocation/errors. */
 extern bool pgzx_tuple_attribute(TupleDesc desc, int attnum,

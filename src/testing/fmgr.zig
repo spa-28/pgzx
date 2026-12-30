@@ -1,3 +1,4 @@
+const std = @import("std");
 const pgzx = @import("../pgzx.zig");
 
 const pg = pgzx.pg;
@@ -27,7 +28,18 @@ pub fn required(value: LegacyResult) LegacyResult {
     return value;
 }
 
+// Only the postmaster's environment can opt in to invasive regressions.
+fn isDisposable() bool {
+    const value = pg.getenv("PGZX_TEST_DISPOSABLE");
+    return value != null and std.mem.eql(u8, std.mem.span(value), "1");
+}
+
+pub fn requireDisposable() !void {
+    if (!isDisposable()) return error.DisposableClusterRequired;
+}
+
 comptime {
+    pgzx.sql.function("pgzx_test_disposable", isDisposable);
     pgzx.PG_FUNCTION_V1("pgzx_test_fmgr_optional_legacy", optionalLegacy);
     pgzx.PG_FUNCTION_V1("pgzx_test_fmgr_probe_in", probeIn);
     pgzx.PG_FUNCTION_V1("pgzx_test_fmgr_probe_out", probeOut);

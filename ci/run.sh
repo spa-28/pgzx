@@ -7,7 +7,7 @@ examples=(./examples/*)
 
 fail() {
 	echo "$1" >&2
-	exit 1
+	exit "${2:-1}"
 }
 
 build_example() {
@@ -39,8 +39,6 @@ for job in "${build_jobs[@]}"; do
 	wait "$job" || fail "Failed to build example"
 done
 
-echo -e "\n\nStart isolated PostgreSQL"
-cluster=$(mktemp -d /tmp/pgzx.XXXXXXXX) || fail "Failed to create test directory"
 cleanup() {
 	local status=$?
 	if ((status != 0)) && [[ -f $cluster/server.log ]]; then
@@ -52,26 +50,55 @@ cleanup() {
 	fi
 	rm -rf -- "$cluster"
 	if ((status == 0)); then
-		echo "Success!"
+		echo "Isolated PostgreSQL tests passed"
 	fi
 }
-trap cleanup EXIT
-trap 'exit 1' TERM INT
 
-# Examples use PostgreSQL's default port. A private Unix socket lets them
-# keep that port without listening on TCP or sharing a local test server.
-export PGHOST="$cluster" PGPORT=5432 PGDATABASE=postgres
-unset PGHOSTADDR PGSERVICE
-initdb -D "$cluster/data" -U postgres -A trust --no-sync || fail "Failed to initialize PostgreSQL"
+start_cluster() {
+	cluster=$(mktemp -d /tmp/pgzx.XXXXXXXX) || fail "Failed to create test directory"
+	trap cleanup EXIT
+	trap 'exit 1' TERM INT
+	# Private sockets let examples keep the default port without listening on TCP.
+	export PGHOST="$cluster" PGPORT=5432 PGDATABASE=postgres
+	unset PGHOSTADDR PGSERVICE
+	initdb -D "$cluster/data" -U postgres -A trust --no-sync || fail "Failed to initialize PostgreSQL"
+	# run_unit scans server.log for the untranslated WARNING prefix.
+	pg_ctl -D "$cluster/data" -l "$cluster/server.log" -o "-c listen_addresses= -k $cluster -p $PGPORT -c shared_preload_libraries=pgzx_unit -c lc_messages=C -c logging_collector=off" start || fail "Failed to start isolated PostgreSQL"
+}
+
+run_unit() {
+	local status=0 scan_status=0
+	PGZX_EXPECT_DISPOSABLE=$1 zig build -freference-trace -p "$PG_HOME" -Dtest-socket="$PGHOST" unit || status=$?
+	# Check native ResourceOwner and SPI warnings, not the intentional libpq ERROR test.
+	grep -E 'WARNING:[[:space:]]+(([[:alpha:]]+( context)? reference|temporary file|dynamic shared memory|(local )?buffer refcount) leak:|resource was not closed:|attempt to delete invalid SPITupleTable )' "$cluster/server.log" || scan_status=$?
+	case $scan_status in
+		0) ((status)) || status=1 ;;
+		1) ;; # No resource warnings.
+		*)
+			printf 'Failed to read PostgreSQL resource warnings from %s\n' "$cluster/server.log" >&2
+			((status)) || status=$scan_status
+			;;
+	esac
+	return "$status"
+}
+
 pg_version=$(postgres --version) || fail "Failed to determine PostgreSQL version"
 # All versions test shared state at startup. PG19 also tests a shared hash.
 zig build -freference-trace -p "$PG_HOME" install-unit || fail "Failed to install shared memory fixtures"
-PGZX_TEST_DISPOSABLE=1 pg_ctl -D "$cluster/data" -l "$cluster/server.log" -o "-c listen_addresses= -k $cluster -p $PGPORT -c shared_preload_libraries=pgzx_unit" start || fail "Failed to start isolated PostgreSQL"
+
+# The documented manual unit target must also work without the server opt-in.
+(
+	unset PGZX_TEST_DISPOSABLE
+	start_cluster
+	run_unit off
+) || fail "Manual unit run without server opt-in failed" "$?"
+
+PGZX_TEST_DISPOSABLE=1 start_cluster
 psql -X -h "$PGHOST" -p "$PGPORT" -U postgres -d postgres -v ON_ERROR_STOP=1 \
 	-c 'CREATE DATABASE pgzx_reset_wait' || fail "Failed to create reconnect test database"
 
 echo -e "\n\nRun pgzx unit tests:"
-zig build -freference-trace -p "$PG_HOME" -Dtest-socket="$PGHOST" unit || fail "Failed to run pgzx unit tests"
+run_unit on || fail "Failed to run pgzx unit tests" "$?"
 
 # PostgreSQL can append a build suffix immediately after the release/prerelease version.
 is_pg19() {

@@ -10,9 +10,11 @@ else
 	trap 'rm -rf -- "$work"' EXIT
 fi
 unset DESTDIR PGHOSTADDR PGSERVICE PGOPTIONS
+version=$("${PG_CONFIG:-pg_config}" --version)
+[[ $version =~ ^PostgreSQL[[:space:]]([0-9]+) ]]
+sdk_major=${BASH_REMATCH[1]}
 if [[ -n ${PGZX_POSTGRES_VERSION:-} ]]; then
-	version=$("${PG_CONFIG:-pg_config}" --version)
-	[[ $version =~ ^PostgreSQL[[:space:]]([0-9]+) && ${BASH_REMATCH[1]} == "$PGZX_POSTGRES_VERSION" ]]
+	[[ $sdk_major == "$PGZX_POSTGRES_VERSION" ]]
 fi
 pg_home=$(dirname -- "$("${PG_CONFIG:-pg_config}" --bindir)")
 extension_subdir=$(realpath -m --relative-to="$pg_home" -- "$("${PG_CONFIG:-pg_config}" --sharedir)/extension")
@@ -139,10 +141,17 @@ test ! -e "$work/target-mismatch/$extension_subdir/artifact_metadata--1.0.sql"
 build sql -p "$work/native"
 cmp "$first" "$work/native/$extension_subdir/demo--1.0.sql"
 build -p "$work/native"
-for name in fix5_text fix5_point fix5_base; do
+for name in fix5_text fix5_point fix5_base demo_events_extension; do
 	build sql -Dname="$name" -p "$work/native"
 	cp extension/demo.control "$work/native/$extension_subdir/$name.control"
 done
+if ((sdk_major >= 17)); then
+	build sql -Dname=demo_login -p "$work/native"
+	cp extension/demo.control "$work/native/$extension_subdir/demo_login.control"
+else
+	reject 'login event requires PostgreSQL 17 or newer' sql -Dname=demo_login -p "$work/login-rejected"
+	test ! -e "$work/login-rejected/$extension_subdir/demo_login--1.0.sql"
+fi
 # A successful link with poisoned bodies and no backend undefined imports is the host proof.
 count=0
 while IFS= read -r -d '' tool; do
@@ -192,5 +201,5 @@ cleanup_server() {
 trap cleanup_server EXIT
 initdb -D "$work/data" -U postgres -A trust --no-sync >"$work/initdb.log"
 pg_ctl -D "$work/data" -l "$work/server.log" -o "-c listen_addresses= -k $PGHOST" -w start
-psql -X -v ON_ERROR_STOP=1 -f "$root/ci/ddl/check.sql"
+PGZX_TEST_DISPOSABLE=1 psql -X -v ON_ERROR_STOP=1 -f "$root/ci/ddl/check.sql"
 psql -X -v ON_ERROR_STOP=1 -f "$root/ci/ddl/postscript.sql"

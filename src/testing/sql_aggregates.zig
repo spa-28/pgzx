@@ -9,6 +9,25 @@ fn sum(s: ?i64, x: ?i32) ?i64 {
 fn result(s: ?i64) ?i64 {
     return s;
 }
+fn merge(left: ?i64, right: ?i64) ?i64 {
+    return if (right) |r| (left orelse 0) + r else left;
+}
+const parts = .{
+    .step = .{ .symbol = "pgzx_partial_step", .func = sum },
+    .combine = .{ .symbol = "pgzx_partial_merge", .func = merge },
+    .final = .{ .symbol = "pgzx_partial_final", .func = result },
+};
+fn guaranteedStep(state: ?i64, value: i32) i64 {
+    return (state orelse 0) + value;
+}
+fn guaranteedMerge(left: ?i64, right: ?i64) i64 {
+    return (left orelse 0) + (right orelse 0);
+}
+const guaranteedParts = .{
+    .step = .{ .symbol = "pgzx_partial_guaranteed_step", .func = guaranteedStep },
+    .combine = .{ .symbol = "pgzx_partial_guaranteed_merge", .func = guaranteedMerge },
+    .final = .{ .symbol = "pgzx_partial_guaranteed_final", .func = result },
+};
 
 pub fn testAggregateSumGroupsAndNulls() !void {
     const s = try pgzx.spi.connect();
@@ -37,6 +56,74 @@ pub fn testAggregateSumGroupsAndNulls() !void {
     try std.testing.expectEqual(try empty.get(?i64, 2), try empty.get(?i64, 1));
 }
 
+pub fn testParallelAggregateSqlStateCallbacks() !void {
+    const s = try pgzx.spi.connect();
+    defer pgzx.spi.finish();
+    _ = try pgzx.spi.exec(
+        \\CREATE FUNCTION pg_temp.pgzx_partial_step(bigint,integer) RETURNS bigint AS '$libdir/pgzx_unit','pgzx_partial_step' LANGUAGE C;
+        \\CREATE FUNCTION pg_temp.pgzx_partial_merge(bigint,bigint) RETURNS bigint AS '$libdir/pgzx_unit','pgzx_partial_merge' LANGUAGE C;
+        \\CREATE FUNCTION pg_temp.pgzx_partial_final(bigint) RETURNS bigint AS '$libdir/pgzx_unit','pgzx_partial_final' LANGUAGE C;
+        \\CREATE AGGREGATE pg_temp.pgzx_partial_sum(integer) (SFUNC=pg_temp.pgzx_partial_step,STYPE=bigint,COMBINEFUNC=pg_temp.pgzx_partial_merge,FINALFUNC=pg_temp.pgzx_partial_final,PARALLEL=SAFE);
+        \\CREATE FUNCTION pg_temp.pgzx_partial_text_step(text,text) RETURNS text AS '$libdir/pgzx_unit','pgzx_partial_text_step' LANGUAGE C;
+        \\CREATE FUNCTION pg_temp.pgzx_partial_text_merge(text,text) RETURNS text AS '$libdir/pgzx_unit','pgzx_partial_text_merge' LANGUAGE C;
+        \\CREATE FUNCTION pg_temp.pgzx_partial_text_final(text) RETURNS text AS '$libdir/pgzx_unit','pgzx_partial_text_final' LANGUAGE C;
+        \\CREATE AGGREGATE pg_temp.pgzx_partial_max(text) (SFUNC=pg_temp.pgzx_partial_text_step,STYPE=text,COMBINEFUNC=pg_temp.pgzx_partial_text_merge,FINALFUNC=pg_temp.pgzx_partial_text_final,PARALLEL=SAFE);
+        \\CREATE AGGREGATE pg_temp.pgzx_partial_merge_probe(bigint) (SFUNC=pg_temp.pgzx_partial_merge,STYPE=bigint);
+        \\CREATE AGGREGATE pg_temp.pgzx_partial_text_merge_probe(text) (SFUNC=pg_temp.pgzx_partial_text_merge,STYPE=text);
+    , .{});
+    var rows = try s.query(
+        "SELECT count(*) FROM (" ++
+            "SELECT pg_temp.pgzx_partial_sum(x) got,sum(x) expected FROM (SELECT NULL::integer x WHERE false) v UNION ALL " ++
+            "SELECT pg_temp.pgzx_partial_sum(x),sum(x) FROM (VALUES (NULL::integer),(NULL)) v(x) UNION ALL " ++
+            "SELECT pg_temp.pgzx_partial_sum(x),sum(x) FROM (VALUES (1),(NULL),(4)) v(x)" ++
+            ") checks WHERE got IS DISTINCT FROM expected",
+        .{},
+    );
+    defer rows.deinit();
+    try std.testing.expect(rows.next());
+    try std.testing.expectEqual(0, try rows.get(i64, 1));
+    var groups = try s.query(
+        "SELECT count(*) FROM (SELECT g,pg_temp.pgzx_partial_sum(x) got,sum(x) expected " ++
+            "FROM (VALUES (1,1),(1,NULL),(1,4),(2,NULL),(2,NULL),(3,-7),(3,2)) v(g,x) GROUP BY g) checks " ++
+            "WHERE got IS DISTINCT FROM expected",
+        .{},
+    );
+    defer groups.deinit();
+    try std.testing.expect(groups.next());
+    try std.testing.expectEqual(0, try groups.get(i64, 1));
+    var text = try s.query(
+        "SELECT count(*) FROM (SELECT g,pg_temp.pgzx_partial_max(x) got,max(x) expected " ++
+            "FROM (VALUES (1,'alpha'::text),(1,NULL),(1,'zebra'),(2,NULL),(2,'beta')) v(g,x) GROUP BY g) checks " ++
+            "WHERE got IS DISTINCT FROM expected",
+        .{},
+    );
+    defer text.deinit();
+    try std.testing.expect(text.next());
+    try std.testing.expectEqual(0, try text.get(i64, 1));
+    var merged = try s.query(
+        "SELECT count(*) WHERE " ++
+            "(SELECT pg_temp.pgzx_partial_merge_probe(x ORDER BY n) FROM (VALUES (1,NULL::bigint),(2,NULL)) v(n,x)) IS DISTINCT FROM NULL::bigint OR " ++
+            "(SELECT pg_temp.pgzx_partial_merge_probe(x ORDER BY n) FROM (VALUES (1,NULL::bigint),(2,4)) v(n,x)) IS DISTINCT FROM 4::bigint OR " ++
+            "(SELECT pg_temp.pgzx_partial_merge_probe(x ORDER BY n) FROM (VALUES (1,4),(2,NULL::bigint)) v(n,x)) IS DISTINCT FROM 4::bigint OR " ++
+            "(SELECT pg_temp.pgzx_partial_merge_probe(x ORDER BY n) FROM (VALUES (1,1),(2,4),(3,9)) v(n,x)) IS DISTINCT FROM 14::bigint",
+        .{},
+    );
+    defer merged.deinit();
+    try std.testing.expect(merged.next());
+    try std.testing.expectEqual(0, try merged.get(i64, 1));
+    var merged_text = try s.query(
+        "SELECT count(*) WHERE " ++
+            "(SELECT pg_temp.pgzx_partial_text_merge_probe(x ORDER BY n) FROM (VALUES (1,NULL::text),(2,NULL)) v(n,x)) IS DISTINCT FROM NULL::text OR " ++
+            "(SELECT pg_temp.pgzx_partial_text_merge_probe(x ORDER BY n) FROM (VALUES (1,NULL::text),(2,'alpha')) v(n,x)) IS DISTINCT FROM 'alpha'::text OR " ++
+            "(SELECT pg_temp.pgzx_partial_text_merge_probe(x ORDER BY n) FROM (VALUES (1,'zebra'::text),(2,NULL)) v(n,x)) IS DISTINCT FROM 'zebra'::text OR " ++
+            "(SELECT pg_temp.pgzx_partial_text_merge_probe(x ORDER BY n) FROM (VALUES (1,'alpha'::text),(2,'zebra'),(3,'beta')) v(n,x)) IS DISTINCT FROM 'zebra'::text",
+        .{},
+    );
+    defer merged_text.deinit();
+    try std.testing.expect(merged_text.next());
+    try std.testing.expectEqual(0, try merged_text.get(i64, 1));
+}
+
 fn textStep(state: ?[]const u8, value: ?[]const u8) !?[]const u8 {
     const x = value orelse return state;
     return try std.fmt.allocPrint(pgzx.mem.PGCurrentContextAllocator, "{s}{s}", .{ state orelse "", x });
@@ -44,6 +131,23 @@ fn textStep(state: ?[]const u8, value: ?[]const u8) !?[]const u8 {
 fn textFinal(state: ?[]const u8) ?[]const u8 {
     return state;
 }
+fn textMaximum(left: ?[]const u8, right: ?[]const u8) ?[]const u8 {
+    const r = right orelse return left;
+    const l = left orelse return r;
+    return if (std.mem.order(u8, l, r) == .lt) r else l;
+}
+fn textMaximumStep(state: ?[]const u8, value: ?[]const u8) ?[]const u8 {
+    return textMaximum(state, value);
+}
+fn textMaximumMerge(fcinfo: pg.FunctionCallInfo, left: ?[]const u8, right: ?[]const u8) !?[]const u8 {
+    if (fcinfo == null) return error.SqlTypeMismatch;
+    return textMaximum(left, right);
+}
+const textParts = .{
+    .step = .{ .symbol = "pgzx_partial_text_step", .func = textMaximumStep },
+    .combine = .{ .symbol = "pgzx_partial_text_merge", .func = textMaximumMerge },
+    .final = .{ .symbol = "pgzx_partial_text_final", .func = textFinal },
+};
 fn lengthFinal(state: ?[]const u8) ?i64 {
     return if (state) |v| @intCast(v.len) else null;
 }
@@ -93,6 +197,11 @@ fn strictStep(fcinfo: pg.FunctionCallInfo, state: i64, value: i64) i64 {
 fn strictFinal(state: i64) i64 {
     return state + 100;
 }
+const strictParallelParts = .{
+    .step = .{ .symbol = "pgzx_partial_strict_step", .func = strictStep },
+    .combine = .{ .symbol = "pgzx_partial_strict_merge", .func = guaranteedMerge },
+    .final = .{ .symbol = "pgzx_partial_strict_final", .func = result },
+};
 
 pub fn testAggregateStrictInitializationAndEmptyFinal() !void {
     const s = try pgzx.spi.connect();
@@ -180,6 +289,10 @@ pub fn testAggregateNativeContextAndMetadataGuards() !void {
 }
 
 comptime {
+    sql.parallelAggregate(parts);
+    sql.parallelAggregate(guaranteedParts);
+    sql.parallelAggregate(textParts);
+    sql.parallelAggregate(strictParallelParts);
     sql.aggregate("pgzx_step", sum, "pgzx_final", result);
     sql.aggregate("pgzx_ag_text_step", textStep, "pgzx_ag_text_final", textFinal);
     sql.aggregate("pgzx_ag_length_step", textStep, "pgzx_ag_length_final", lengthFinal);

@@ -4,9 +4,14 @@ const codec = @import("codec.zig");
 const named = @import("named.zig");
 const scalar = @import("function.zig");
 const sets = @import("set.zig");
+const streams = @import("stream.zig");
 const aggregates = @import("aggregate.zig");
+const partial = @import("parallel.zig");
+const moving = @import("moving.zig");
+const NativeType = @import("aggregate_state.zig").NativeType;
 const custom = @import("custom.zig");
 const triggers = @import("trigger.zig");
+const event_trigger = @import("event_trigger.zig");
 
 /// Omitted policies stay omitted in SQL; declarations never infer safety/grants.
 pub const FunctionOptions = struct {
@@ -20,7 +25,40 @@ pub const AggregateOptions = struct {
     final: FunctionOptions = .{},
 };
 
-const Kind = enum { definition, base, function, set, aggregate, trigger, requires };
+pub const ParallelAggregateOptions = struct {
+    initial: ?[]const u8 = null,
+    parallel: enum { safe, restricted, unsafe } = .unsafe,
+    step: FunctionOptions = .{},
+    combine: FunctionOptions = .{},
+    final: FunctionOptions = .{},
+    serial: ?FunctionOptions = null,
+    deserial: ?FunctionOptions = null,
+};
+
+pub const MovingAggregateOptions = struct {
+    plain: struct {
+        initial: ?[]const u8 = null,
+        step: FunctionOptions = .{},
+        final: FunctionOptions = .{},
+        combine: ?FunctionOptions = null,
+        serial: ?FunctionOptions = null,
+        deserial: ?FunctionOptions = null,
+    } = .{},
+    moving: struct {
+        initial: ?[]const u8 = null,
+        step: FunctionOptions = .{},
+        inverse: FunctionOptions = .{},
+        final: ?FunctionOptions = null,
+    } = .{},
+    parallel: enum { safe, restricted, unsafe } = .unsafe,
+};
+
+pub const EventTriggerOptions = struct {
+    event: event_trigger.EventTrigger.Event,
+    tags: ?[]const []const u8 = null,
+};
+
+const Kind = enum { definition, base, function, set, stream, aggregate, parallel_aggregate, moving_aggregate, trigger, event_trigger, event_binding, requires };
 const Name = struct {
     name: []const u8,
     schema: ?[]const u8 = null,
@@ -29,11 +67,11 @@ const Name = struct {
 const Call = struct {
     name: Name,
     symbol: []const u8,
-    inputs: []const codec.Descriptor,
-    outputs: []const codec.Descriptor,
+    inputs: []const NativeType,
+    outputs: []const NativeType,
     columns: ?[]const []const u8 = null,
     set: bool = false,
-    trigger: bool = false,
+    result_kind: enum { normal, trigger, event_trigger } = .normal,
     options: FunctionOptions = .{},
 };
 
@@ -76,15 +114,16 @@ pub fn setFunction(comptime name: []const u8, comptime symbol: []const u8, compt
     return struct {
         pub const kind = Kind.set;
         pub const original = callback;
-        pub const calls: [1]Call = .{checkedCall(.{
-            .name = .{ .name = name },
-            .symbol = symbol,
-            .inputs = &S.inputs,
-            .outputs = &S.outputs,
-            .columns = S.column_names,
-            .set = true,
-            .options = options,
-        })};
+        pub const calls: [1]Call = .{setCall(name, symbol, S, options)};
+    };
+}
+
+pub fn streamFunction(comptime name: []const u8, comptime symbol: []const u8, comptime factory: anytype, comptime options: FunctionOptions) type {
+    const S = streams.signature(factory);
+    return struct {
+        pub const kind = Kind.stream;
+        pub const original = factory;
+        pub const calls: [1]Call = .{setCall(name, symbol, S, options)};
     };
 }
 
@@ -110,12 +149,168 @@ pub fn aggregate(comptime name: []const u8, comptime step_symbol: []const u8, co
     };
 }
 
+pub fn parallelAggregate(comptime name: []const u8, comptime callbacks: anytype, comptime options: ParallelAggregateOptions) type {
+    const S = partial.signature(callbacks);
+    const managed = @hasDecl(S, "managed");
+    identifier(name);
+    if (managed) {
+        if (options.initial != null) @compileError("pgzx.sql.ddl: internal aggregate cannot have initial");
+        if (options.step.strict or options.combine.strict or options.final.strict)
+            @compileError("pgzx.sql.ddl: managed step/combine/final must not be STRICT");
+        if (!(options.serial orelse .{ .strict = true }).strict or !(options.deserial orelse .{ .strict = true }).strict)
+            @compileError("pgzx.sql.ddl: managed serial/deserial must be STRICT");
+    } else {
+        if (options.serial != null or options.deserial != null)
+            @compileError("pgzx.sql.ddl: serial/deserial options require managed internal state");
+        if (options.initial) |initial| safeText(initial);
+        if (options.initial == null) {
+            if (!S.step.inputs[0].nullable and !options.step.strict)
+                @compileError("pgzx.sql.ddl: parallel step requires optional state or STRICT without initial");
+            if ((!S.combine.inputs[0].nullable or !S.combine.inputs[1].nullable) and !options.combine.strict)
+                @compileError("pgzx.sql.ddl: parallel combine requires optional states or STRICT without initial");
+            if (!S.final.inputs[0].nullable and !options.final.strict)
+                @compileError("pgzx.sql.ddl: parallel final requires optional state or STRICT without initial");
+        }
+    }
+    const Calls = [_]Call{
+        scalarCall(.{ .name = callbacks.step.symbol }, callbacks.step.symbol, S.step, options.step),
+        scalarCall(.{ .name = callbacks.final.symbol }, callbacks.final.symbol, S.final, options.final),
+        scalarCall(.{ .name = callbacks.combine.symbol }, callbacks.combine.symbol, S.combine, options.combine),
+    } ++ (if (managed) [_]Call{
+        scalarCall(.{ .name = callbacks.serial.symbol }, callbacks.serial.symbol, S.serial, options.serial orelse .{ .strict = true }),
+        scalarCall(.{ .name = callbacks.deserial.symbol }, callbacks.deserial.symbol, S.deserial, options.deserial orelse .{ .strict = true }),
+    } else [_]Call{});
+    if (!managed and options.step.strict and options.initial == null and
+        (S.inputs.len == 0 or !S.state.sameType(S.inputs[0])))
+        @compileError("pgzx.sql.ddl: STRICT aggregate without initial requires a first input matching its state type");
+    return struct {
+        pub const kind = Kind.parallel_aggregate;
+        pub const sql_name: Name = .{ .name = name };
+        pub const original = callbacks;
+        pub const signature = S;
+        pub const policy = options;
+        pub const calls = Calls;
+    };
+}
+
+pub fn movingAggregate(comptime name: []const u8, comptime callbacks: anytype, comptime options: MovingAggregateOptions) type {
+    @setEvalBranchQuota(1000000);
+    const S = moving.signature(callbacks);
+    identifier(name);
+    validateMovingBranch(S.plain, options.plain.initial, options.plain.step, options.plain.final);
+    validateMovingBranch(S.moving, options.moving.initial, options.moving.step, options.moving.final orelse .{});
+    if (options.moving.step.strict != options.moving.inverse.strict)
+        @compileError("pgzx.sql.ddl: moving step and inverse must have matching STRICT policies");
+    if (@hasDecl(S.moving, "managed") and options.moving.inverse.strict)
+        @compileError("pgzx.sql.ddl: managed moving inverse must not be STRICT");
+    if (!@hasDecl(S.moving, "final") and options.moving.final != null)
+        @compileError("pgzx.sql.ddl: moving final options require a final role");
+    const combine = @hasDecl(S.plain, "combine");
+    const transport = combine and @hasDecl(S.plain, "managed");
+    if (!combine and options.plain.combine != null)
+        @compileError("pgzx.sql.ddl: combine options require a combine role");
+    if (!transport and (options.plain.serial != null or options.plain.deserial != null))
+        @compileError("pgzx.sql.ddl: serial/deserial options require managed parallel state");
+    if (combine) {
+        const policy: FunctionOptions = options.plain.combine orelse .{};
+        if (transport) {
+            if (policy.strict) @compileError("pgzx.sql.ddl: managed combine must not be STRICT");
+            if (!(options.plain.serial orelse .{ .strict = true }).strict or !(options.plain.deserial orelse .{ .strict = true }).strict)
+                @compileError("pgzx.sql.ddl: managed serial/deserial must be STRICT");
+        } else if (options.plain.initial == null and !policy.strict and
+            (!S.plain.combine.inputs[0].nullable or !S.plain.combine.inputs[1].nullable))
+            @compileError("pgzx.sql.ddl: combine requires optional states or STRICT without initial");
+    }
+    const Calls = [_]Call{
+        scalarCall(.{ .name = callbacks.plain.step.symbol }, callbacks.plain.step.symbol, S.plain.step, options.plain.step),
+        scalarCall(.{ .name = callbacks.plain.final.symbol }, callbacks.plain.final.symbol, S.plain.final, options.plain.final),
+    } ++ (if (combine) [_]Call{
+        scalarCall(.{ .name = callbacks.plain.combine.symbol }, callbacks.plain.combine.symbol, S.plain.combine, options.plain.combine orelse .{}),
+    } else [_]Call{}) ++ (if (transport) [_]Call{
+        scalarCall(.{ .name = callbacks.plain.serial.symbol }, callbacks.plain.serial.symbol, S.plain.serial, options.plain.serial orelse .{ .strict = true }),
+        scalarCall(.{ .name = callbacks.plain.deserial.symbol }, callbacks.plain.deserial.symbol, S.plain.deserial, options.plain.deserial orelse .{ .strict = true }),
+    } else [_]Call{}) ++ [_]Call{
+        scalarCall(.{ .name = callbacks.moving.step.symbol }, callbacks.moving.step.symbol, S.moving.step, options.moving.step),
+        scalarCall(.{ .name = callbacks.moving.inverse.symbol }, callbacks.moving.inverse.symbol, S.moving.inverse, options.moving.inverse),
+    } ++ (if (@hasDecl(S.moving, "final")) [_]Call{
+        scalarCall(.{ .name = callbacks.moving.final.symbol }, callbacks.moving.final.symbol, S.moving.final, options.moving.final orelse .{}),
+    } else [_]Call{});
+    const Item = struct {
+        pub const kind = Kind.moving_aggregate;
+        pub const sql_name: Name = .{ .name = name };
+        pub const original = callbacks;
+        pub const signature = S;
+        pub const policy = options;
+        pub const calls = Calls;
+    };
+    validate(.{Item});
+    return Item;
+}
+
+fn validateMovingBranch(comptime S: type, comptime initial: ?[]const u8, comptime step: FunctionOptions, comptime final: FunctionOptions) void {
+    if (@hasDecl(S, "managed")) {
+        if (initial != null) @compileError("pgzx.sql.ddl: internal branch cannot have initial");
+        if (step.strict or final.strict) @compileError("pgzx.sql.ddl: managed step/final must not be STRICT");
+        return;
+    }
+    if (initial) |text| {
+        safeText(text);
+    } else {
+        if (step.strict) {
+            if (S.inputs.len == 0 or !S.state.sameType(S.inputs[0]))
+                @compileError("pgzx.sql.ddl: STRICT aggregate without initial requires a first input matching its state type");
+        } else if (!S.state.nullable)
+            @compileError("pgzx.sql.ddl: step requires optional state or STRICT without initial");
+        if (@hasDecl(S, "final") and !S.final.inputs[0].nullable and !final.strict)
+            @compileError("pgzx.sql.ddl: final requires optional state or STRICT without initial");
+    }
+}
+
 pub fn trigger(comptime name: []const u8, comptime symbol: []const u8, comptime callback: anytype) type {
     triggers.validate(callback);
     return struct {
         pub const kind = Kind.trigger;
         pub const original = callback;
-        pub const calls: [1]Call = .{checkedCall(.{ .name = .{ .name = name }, .symbol = symbol, .inputs = &.{}, .outputs = &.{}, .trigger = true })};
+        pub const calls: [1]Call = .{checkedCall(.{ .name = .{ .name = name }, .symbol = symbol, .inputs = &.{}, .outputs = &.{}, .result_kind = .trigger })};
+    };
+}
+
+/// Declare only a zero-argument function; database-wide activation is separate.
+pub fn eventTrigger(comptime name: []const u8, comptime symbol: []const u8, comptime callback: anytype) type {
+    event_trigger.validate(callback);
+    const call = checkedCall(.{ .name = .{ .name = name }, .symbol = symbol, .inputs = &.{}, .outputs = &.{}, .result_kind = .event_trigger });
+    return struct {
+        pub const kind = Kind.event_trigger;
+        pub const original = callback;
+        pub const calls: [1]Call = .{call};
+    };
+}
+
+/// Opt-in, database-wide binding. Login handlers can prevent new connections:
+/// keep them brief and do not write on standbys. No privileges are inferred.
+pub fn bindEventTrigger(comptime name: []const u8, comptime Handler: type, comptime options: EventTriggerOptions) type {
+    identifier(name);
+    if (@typeInfo(Handler) != .@"struct" or !@hasDecl(Handler, "kind") or Handler.kind != .event_trigger)
+        @compileError("pgzx.sql.ddl: binding requires a ddl.eventTrigger handler");
+    if (options.tags) |tags| {
+        if (options.event == .login) @compileError("pgzx.sql.ddl: login event cannot have tags");
+        if (tags.len == 0) @compileError("pgzx.sql.ddl: event trigger tags must not be empty");
+        for (tags, 0..) |tag, i| {
+            if (tag.len == 0) @compileError("pgzx.sql.ddl: event trigger tag must not be empty");
+            safeText(tag);
+            for (tags[0..i]) |other| {
+                if (std.ascii.eqlIgnoreCase(tag, other)) @compileError("pgzx.sql.ddl: duplicate event trigger tag");
+            }
+        }
+    }
+    if (options.event == .login and pg.PG_VERSION_NUM < 170000)
+        @compileError("pgzx.sql.ddl: login event requires PostgreSQL 17 or newer");
+    return struct {
+        pub const kind = Kind.event_binding;
+        pub const binding_name = name;
+        pub const handler = Handler;
+        pub const policy = options;
+        pub const calls: [0]Call = .{};
     };
 }
 
@@ -136,12 +331,16 @@ pub fn requires(comptime extension: []const u8, comptime schema: []const u8) typ
 pub inline fn register(comptime items: anytype) void {
     comptime validate(items);
     inline for (items) |Item| switch (Item.kind) {
-        .definition, .requires => {},
+        .definition, .requires, .event_binding => {},
         .base => custom.baseType(Item.Type, Item.calls[0].symbol, Item.calls[1].symbol),
         .function => scalar.function(Item.calls[0].symbol, Item.original),
         .set => sets.setFunction(Item.calls[0].symbol, Item.original),
+        .stream => streams.streamFunction(Item.calls[0].symbol, Item.original),
         .aggregate => aggregates.aggregate(Item.calls[0].symbol, Item.transition, Item.calls[1].symbol, Item.finalize),
+        .parallel_aggregate => partial.aggregate(Item.original),
+        .moving_aggregate => moving.aggregate(Item.original),
         .trigger => triggers.trigger(Item.calls[0].symbol, Item.original),
+        .event_trigger => event_trigger.eventTrigger(Item.calls[0].symbol, Item.original),
     };
 }
 
@@ -178,7 +377,7 @@ pub fn render(comptime extension: []const u8, comptime items: anytype) []const u
             const start = "CREATE TYPE " ++ typeName(extension, items, codec.describe(T).?) ++ " (INPUT = ";
             const end = ", INTERNALLENGTH = " ++ (if (layout.length) |n| std.fmt.comptimePrint("{d}", .{n}) else "VARIABLE") ++
                 ", ALIGNMENT = " ++ alignment ++ ", STORAGE = " ++ (if (layout.length != null) "plain" else "extended") ++ ")";
-            sql = sql ++ renderWithCallbacks(extension, Item.calls, start, ", OUTPUT = ", end);
+            sql = sql ++ renderWithCallbacks(extension, Item.calls, .{ start, ", OUTPUT = ", end });
         }
         var emitted: [items.len]bool = @splat(false);
         var remaining: usize = 0;
@@ -202,42 +401,107 @@ pub fn render(comptime extension: []const u8, comptime items: anytype) []const u
         for (items) |Item| {
             switch (Item.kind) {
                 .base => continue,
-                .function, .set => validateCallback(items, Item.original, Item.kind == .set),
+                .function, .set, .stream => validateCallback(items, Item.original, Item.kind),
                 .aggregate => {
-                    validateCallback(items, Item.transition, false);
-                    validateCallback(items, Item.finalize, false);
+                    validateCallback(items, Item.transition, .function);
+                    validateCallback(items, Item.finalize, .function);
+                },
+                .parallel_aggregate => {
+                    // Reference validation ignores opaque/injected pointers.
+                    // Do not inspect deserial's private T as a SQL result.
+                    const C = Item.original;
+                    validateCallback(items, C.step.func, .function);
+                    validateCallback(items, C.combine.func, .function);
+                    validateCallback(items, C.final.func, .function);
+                },
+                .moving_aggregate => {
+                    const C = Item.original;
+                    validateCallback(items, C.plain.step.func, .function);
+                    validateCallback(items, C.plain.final.func, .function);
+                    if (@hasField(@TypeOf(C.plain), "combine")) validateCallback(items, C.plain.combine.func, .function);
+                    validateCallback(items, C.moving.step.func, .function);
+                    validateCallback(items, C.moving.inverse.func, .function);
+                    if (@hasField(@TypeOf(C.moving), "final")) validateCallback(items, C.moving.final.func, .function);
                 },
                 else => {},
             }
             for (Item.calls) |call| sql = sql ++ renderCall(extension, items, call);
         }
         for (items) |Item| {
-            if (Item.kind != .aggregate) continue;
+            if (!isAggregate(Item.kind)) continue;
+            if (Item.kind == .moving_aggregate) {
+                sql = sql ++ renderMovingAggregate(extension, items, Item);
+                continue;
+            }
             const S = Item.signature;
             const start = "CREATE AGGREGATE " ++ renderName(extension, Item.sql_name) ++ "(" ++
                 (if (S.inputs.len == 0) "*" else typeList(extension, items, S.inputs)) ++ ") (SFUNC = ";
             const middle = ", STYPE = " ++ typeName(extension, items, S.state) ++ ", FINALFUNC = ";
             const end = (if (Item.policy.initial) |initial| ", INITCOND = " ++ literal(initial) else "") ++ ")";
-            sql = sql ++ renderWithCallbacks(extension, Item.calls, start, middle, end);
+            if (Item.kind == .aggregate) {
+                sql = sql ++ renderWithCallbacks(extension, Item.calls, .{ start, middle, end });
+            } else {
+                const tail = (if (Item.policy.initial) |initial| ", INITCOND = " ++ literal(initial) else "") ++ ", PARALLEL = " ++ switch (Item.policy.parallel) {
+                    .safe => "SAFE",
+                    .restricted => "RESTRICTED",
+                    .unsafe => "UNSAFE",
+                } ++ ")";
+                sql = sql ++ renderWithCallbacks(extension, Item.calls, if (@hasDecl(S, "managed"))
+                    .{ start, middle, ", COMBINEFUNC = ", ", SERIALFUNC = ", ", DESERIALFUNC = ", tail }
+                else
+                    .{ start, middle, ", COMBINEFUNC = ", tail });
+            }
+        }
+        for (items) |Item| {
+            if (Item.kind != .event_binding) continue;
+            var start: []const u8 = "CREATE EVENT TRIGGER " ++ quotedIdentifier(Item.binding_name) ++ " ON " ++ @tagName(Item.policy.event);
+            if (Item.policy.tags) |tags| {
+                start = start ++ " WHEN TAG IN (";
+                for (tags, 0..) |tag, i| start = start ++ (if (i == 0) "" else ", ") ++ literal(tag);
+                start = start ++ ")";
+            }
+            sql = sql ++ renderWithCallbacks(extension, Item.handler.calls, .{ start ++ " EXECUTE FUNCTION ", "()" });
         }
         return sql;
     }
 }
 
-// Both support functions belong to the same schema. For relocatable types and
-// aggregates, qualify them at install time so pg_catalog cannot win lookup.
-fn renderWithCallbacks(
-    comptime extension: []const u8,
-    comptime calls: [2]Call,
-    comptime start: []const u8,
-    comptime middle: []const u8,
-    comptime end: []const u8,
-) []const u8 {
-    const first = renderName(extension, calls[0].name);
-    const second = renderName(extension, calls[1].name);
-    if (calls[0].name.schema != null) return start ++ first ++ middle ++ second ++ end ++ ";\n";
-    const body = "DECLARE ns pg_catalog.text := pg_catalog.quote_ident(pg_catalog.current_schema()); BEGIN EXECUTE " ++
-        literal(start) ++ " || ns || " ++ literal("." ++ first ++ middle) ++ " || ns || " ++ literal("." ++ second ++ end) ++ "; END";
+fn renderMovingAggregate(comptime extension: []const u8, comptime items: anytype, comptime Item: type) []const u8 {
+    const S = Item.signature;
+    const p = Item.policy;
+    const fragments = .{
+        "CREATE AGGREGATE " ++ renderName(extension, Item.sql_name) ++ "(" ++
+            (if (S.inputs.len == 0) "*" else typeList(extension, items, S.inputs)) ++ ") (SFUNC = ",
+        ", STYPE = " ++ typeName(extension, items, S.plain.state) ++ ", FINALFUNC = ",
+    } ++ (if (@hasDecl(S.plain, "combine")) .{", COMBINEFUNC = "} else .{}) ++
+        (if (@hasDecl(S.plain, "serial")) .{ ", SERIALFUNC = ", ", DESERIALFUNC = " } else .{}) ++ .{
+        ", MSFUNC = ",
+        ", MINVFUNC = ",
+    } ++ (if (@hasDecl(S.moving, "final")) .{", MSTYPE = " ++ typeName(extension, items, S.moving.state) ++ ", MFINALFUNC = "} else .{}) ++ .{
+        (if (!@hasDecl(S.moving, "final")) ", MSTYPE = " ++ typeName(extension, items, S.moving.state) else "") ++
+            (if (p.plain.initial) |initial| ", INITCOND = " ++ literal(initial) else "") ++
+            (if (p.moving.initial) |initial| ", MINITCOND = " ++ literal(initial) else "") ++
+            ", PARALLEL = " ++ switch (p.parallel) {
+            .safe => "SAFE",
+            .restricted => "RESTRICTED",
+            .unsafe => "UNSAFE",
+        } ++ ")",
+    };
+    // Ordinary aggregates default both final modification policies to READ_ONLY.
+    return renderWithCallbacks(extension, Item.calls, fragments);
+}
+
+// All support functions belong to the same schema. Preserve the two-role SQL
+// bytes while also qualifying every partial/transport role at installation.
+fn renderWithCallbacks(comptime extension: []const u8, comptime calls: anytype, comptime fragments: anytype) []const u8 {
+    var result: []const u8 = fragments[0];
+    if (calls[0].name.schema != null) {
+        for (calls, 0..) |call, i| result = result ++ renderName(extension, call.name) ++ fragments[i + 1];
+        return result ++ ";\n";
+    }
+    result = literal(result);
+    for (calls, 0..) |call, i| result = result ++ " || ns || " ++ literal("." ++ renderName(extension, call.name) ++ fragments[i + 1]);
+    const body = "DECLARE ns pg_catalog.text := pg_catalog.quote_ident(pg_catalog.current_schema()); BEGIN EXECUTE " ++ result ++ "; END";
     return "DO LANGUAGE plpgsql " ++ literal(body) ++ ";\n";
 }
 
@@ -257,8 +521,33 @@ fn localTypeGuard(comptime items: anytype) []const u8 {
         ")) THEN RAISE EXCEPTION USING ERRCODE = '42710', MESSAGE = 'pgzx.sql.ddl: extension-local type name conflicts with pg_catalog; use an explicit schema identity'; END IF; END") ++ ";\n";
 }
 
+fn nativeType(comptime d: anytype) NativeType {
+    return if (@TypeOf(d) == NativeType) d else .{ .sql = d };
+}
+
+fn nativeTypes(comptime descriptors: anytype) []const NativeType {
+    const values: [descriptors.len]NativeType = blk: {
+        var result: [descriptors.len]NativeType = undefined;
+        for (descriptors, 0..) |d, i| result[i] = nativeType(d);
+        break :blk result;
+    };
+    return &values;
+}
+
 fn scalarCall(comptime name: Name, comptime symbol: []const u8, comptime S: type, comptime options: FunctionOptions) Call {
-    return checkedCall(.{ .name = name, .symbol = symbol, .inputs = &S.inputs, .outputs = &.{S.result}, .options = options });
+    return checkedCall(.{ .name = name, .symbol = symbol, .inputs = nativeTypes(S.inputs), .outputs = nativeTypes(.{S.result}), .options = options });
+}
+
+fn setCall(comptime name: []const u8, comptime symbol: []const u8, comptime S: type, comptime options: FunctionOptions) Call {
+    return checkedCall(.{
+        .name = .{ .name = name },
+        .symbol = symbol,
+        .inputs = nativeTypes(S.inputs),
+        .outputs = nativeTypes(S.outputs),
+        .columns = S.column_names,
+        .set = true,
+        .options = options,
+    });
 }
 
 fn checkedCall(comptime call: Call) Call {
@@ -266,14 +555,9 @@ fn checkedCall(comptime call: Call) Call {
     if (call.name.schema) |schema| identifier(schema);
     if (call.name.extension) |extension| identifier(extension);
     identifier(call.symbol);
-    if (std.mem.startsWith(u8, call.symbol, "pg_finfo_") or std.mem.eql(u8, call.symbol, "Pg_magic_func") or
-        std.mem.startsWith(u8, call.symbol, "_PG_")) @compileError("pgzx.sql.ddl: reserved callback symbol");
-    for (call.symbol, 0..) |ch, i| {
-        if (!(std.ascii.isAlphabetic(ch) or ch == '_' or (i != 0 and std.ascii.isDigit(ch))))
-            @compileError("pgzx.sql.ddl: callback symbol must be a C identifier");
-    }
+    scalar.validateSymbol(call.symbol);
     for (call.inputs) |input| {
-        if (input.nullable and call.options.strict) @compileError("pgzx.sql.ddl: STRICT cannot accept optional arguments");
+        if (input == .sql and input.sql.nullable and call.options.strict) @compileError("pgzx.sql.ddl: STRICT cannot accept optional arguments");
     }
     if (call.columns) |columns| for (columns, 0..) |column, i| {
         identifier(column);
@@ -290,6 +574,15 @@ fn supportName(comptime id: named.Identity, comptime symbol: []const u8) Name {
 
 fn validate(comptime items: anytype) void {
     for (items, 0..) |Item, i| {
+        if (Item.kind == .event_binding) {
+            var handlers: usize = 0;
+            for (items, 0..) |Other, j| {
+                if (Other == Item.handler) handlers += 1;
+                if (j < i and Other.kind == .event_binding and std.mem.eql(u8, Item.binding_name, Other.binding_name))
+                    @compileError("pgzx.sql.ddl: duplicate event trigger binding name");
+            }
+            if (handlers != 1) @compileError("pgzx.sql.ddl: event trigger handler must occur exactly once in items");
+        }
         if (Item.kind == .requires) for (items, 0..) |Other, j| {
             if (j < i and Other.kind == .requires and std.mem.eql(u8, Item.dependency, Other.dependency))
                 @compileError("pgzx.sql.ddl: duplicate extension dependency");
@@ -311,16 +604,20 @@ fn validate(comptime items: anytype) void {
                     if (std.mem.eql(u8, call.symbol, other.symbol)) @compileError("pgzx.sql.ddl: duplicate callback symbol");
                     if (sameName(call.name, other.name) and sameInputs(call.inputs, other.inputs, items)) @compileError("pgzx.sql.ddl: duplicate SQL overload");
                 }
-                if (Other.kind == .aggregate and sameName(call.name, Other.sql_name) and sameInputs(call.inputs, Other.signature.inputs, items))
+                if (isAggregate(Other.kind) and sameName(call.name, Other.sql_name) and sameInputs(call.inputs, Other.signature.inputs, items))
                     @compileError("pgzx.sql.ddl: duplicate SQL overload");
             }
         }
-        if (Item.kind == .aggregate) for (items, 0..) |Other, j| {
+        if (isAggregate(Item.kind)) for (items, 0..) |Other, j| {
             if (j >= i) continue;
-            if (Other.kind == .aggregate and sameName(Item.sql_name, Other.sql_name) and sameInputs(Item.signature.inputs, Other.signature.inputs, items))
+            if (isAggregate(Other.kind) and sameName(Item.sql_name, Other.sql_name) and sameInputs(Item.signature.inputs, Other.signature.inputs, items))
                 @compileError("pgzx.sql.ddl: duplicate SQL overload");
         };
     }
+}
+
+fn isAggregate(kind: Kind) bool {
+    return kind == .aggregate or kind == .parallel_aggregate or kind == .moving_aggregate;
 }
 
 fn sameName(comptime a: Name, comptime b: Name) bool {
@@ -330,9 +627,17 @@ fn sameName(comptime a: Name, comptime b: Name) bool {
 fn sameText(a: ?[]const u8, b: ?[]const u8) bool {
     return if (a) |value| if (b) |other| std.mem.eql(u8, value, other) else false else b == null;
 }
-fn sameInputs(comptime a: []const codec.Descriptor, comptime b: []const codec.Descriptor, comptime items: anytype) bool {
+fn sameInputs(comptime a: anytype, comptime b: anytype, comptime items: anytype) bool {
     if (a.len != b.len) return false;
-    for (a, b) |x, y| {
+    for (a, b) |left, right| {
+        const nx = nativeType(left);
+        const ny = nativeType(right);
+        if (nx == .internal or ny == .internal) {
+            if (nx != .internal or ny != .internal) return false;
+            continue;
+        }
+        const x = nx.sql;
+        const y = ny.sql;
         const x_oid = builtinInputOid(x, items);
         const y_oid = builtinInputOid(y, items);
         if (x_oid != null or y_oid != null) {
@@ -393,8 +698,8 @@ fn renderDefinition(comptime extension: []const u8, comptime items: anytype, com
 
 fn renderCall(comptime extension: []const u8, comptime items: anytype, comptime call: Call) []const u8 {
     var result: []const u8 = "CREATE FUNCTION " ++ renderName(extension, call.name) ++ "(" ++ typeList(extension, items, call.inputs) ++ ") RETURNS ";
-    if (call.trigger) {
-        result = result ++ "trigger";
+    if (call.result_kind != .normal) {
+        result = result ++ @tagName(call.result_kind);
     } else if (call.columns) |columns| {
         result = result ++ "TABLE (";
         for (columns, call.outputs, 0..) |column, d, i| {
@@ -417,7 +722,7 @@ fn renderCall(comptime extension: []const u8, comptime items: anytype, comptime 
     return result ++ ";\n";
 }
 
-fn typeList(comptime extension: []const u8, comptime items: anytype, comptime inputs: []const codec.Descriptor) []const u8 {
+fn typeList(comptime extension: []const u8, comptime items: anytype, comptime inputs: anytype) []const u8 {
     var result: []const u8 = "";
     for (inputs, 0..) |input, i| result = result ++ (if (i == 0) "" else ", ") ++ typeName(extension, items, input);
     return result;
@@ -432,12 +737,16 @@ fn declaration(comptime items: anytype, comptime id: named.Identity) ?type {
 
 // Descriptors retain SQL identity, not the Zig row, enum or codec. Compare
 // those at comptime only, without invoking callbacks or codec hooks.
-fn validateCallback(comptime items: anytype, comptime callback: anytype, comptime is_set: bool) void {
+fn validateCallback(comptime items: anytype, comptime callback: anytype, comptime kind: Kind) void {
     const info = @typeInfo(@TypeOf(callback)).@"fn";
     for (info.param_types) |param| validateReference(items, param.?);
     const Return = info.return_type.?;
-    const Output = if (is_set) sets.signature(callback).SinkType.Row else if (@typeInfo(Return) == .error_union) @typeInfo(Return).error_union.payload else Return;
-    if (is_set and codec.describe(Output) == null) {
+    const Output = switch (kind) {
+        .set => sets.signature(callback).SinkType.Row,
+        .stream => streams.signature(callback).Row,
+        else => if (@typeInfo(Return) == .error_union) @typeInfo(Return).error_union.payload else Return,
+    };
+    if ((kind == .set or kind == .stream) and codec.describe(Output) == null) {
         for (@typeInfo(Output).@"struct".field_types) |F| validateReference(items, F);
     } else validateReference(items, Output);
 }
@@ -482,7 +791,10 @@ fn validateReference(comptime items: anytype, comptime T: type) void {
     }
 }
 
-fn typeName(comptime extension: []const u8, comptime items: anytype, comptime d: codec.Descriptor) []const u8 {
+fn typeName(comptime extension: []const u8, comptime items: anytype, comptime value: anytype) []const u8 {
+    const native = nativeType(value);
+    if (native == .internal) return "internal";
+    const d = native.sql;
     const id = d.identity orelse return d.name;
     id.validate();
     if (id.extension) |owner| {

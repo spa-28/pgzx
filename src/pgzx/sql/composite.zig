@@ -99,10 +99,17 @@ pub fn write(comptime T: type, value: T, destination: pg.MemoryContext) !pg.Datu
     const info = @typeInfo(T.RowType).@"struct";
     var scratch = try mem.createTempAllocSet("pgzx composite write", .{ .parent = destination });
     defer scratch.deinit();
+    const nested = if (comptime codec.hasCustomEncoder(T)) try codec.NestedOids(T).capture();
     var values: [info.field_names.len]pg.Datum = undefined;
     var nulls: [info.field_names.len]bool = undefined;
     inline for (info.field_names, info.field_types, 0..) |name, F, i| {
         const nd = try codec.encode(F, @field(value.value, name), try codec.resolve(F), scratch.context());
+        // Native formation uses the current descriptor. Reject DDL before
+        // encoding another field or handing old Datums to that descriptor.
+        if (comptime codec.hasCustomEncoder(F)) {
+            if (try codec.resolve(T) != oid) return error.SqlTypeMismatch;
+            try nested.validate();
+        }
         values[i] = nd.value;
         nulls[i] = nd.isnull;
     }

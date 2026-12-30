@@ -6,6 +6,21 @@ const mem = @import("mem.zig");
 
 var error_generation: u64 = 0;
 
+// FlushErrorState resets ErrorContext. Observe that lifetime without reading
+// the private error stack or allocating while handling an ERROR. A flush alone
+// does not repair a damaged SPI frame, so never rewind error_generation here.
+var report_live = false;
+var report_reset = pg.MemoryContextCallback{ .func = reportReset, .arg = null };
+
+fn reportReset(_: ?*anyopaque) callconv(.c) void {
+    report_live = false;
+}
+
+/// Only for deciding whether a callback must rethrow a captured report.
+pub fn hasReportSince(checkpoint: u64) bool {
+    return error_generation != checkpoint and report_live;
+}
+
 /// Capture before backend work to detect an intervening PostgreSQL error,
 /// including one from another pgzx API. Successful protected commands restore
 /// their entry checkpoint after native recovery; ordinary calls/cleanup do not.
@@ -171,6 +186,10 @@ pub const Context = struct {
     pub fn errorValue(self: *Self) error{PGErrorStack} {
         _ = self;
         error_generation +%= 1;
+        if (!report_live) {
+            pg.MemoryContextRegisterResetCallback(pg.ErrorContext, &report_reset);
+            report_live = true;
+        }
         return error.PGErrorStack;
     }
 

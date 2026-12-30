@@ -1,7 +1,6 @@
 const pg = @import("pgzx_pgsys");
 const codec = @import("codec.zig");
 const function = @import("function.zig");
-const fmgr = @import("../fmgr.zig");
 const err = @import("../err.zig");
 const mem = @import("../mem.zig");
 
@@ -17,7 +16,7 @@ fn columnCount(comptime T: type) usize {
     return info.@"struct".field_names.len;
 }
 
-fn columns(comptime T: type) [columnCount(T)]codec.Descriptor {
+pub fn columns(comptime T: type) [columnCount(T)]codec.Descriptor {
     if (comptime codec.describe(T)) |d| return .{d};
     const info = @typeInfo(T);
     var result: [columnCount(T)]codec.Descriptor = undefined;
@@ -35,7 +34,7 @@ fn baseType(comptime T: type) type {
 
 // A named result expands natively. PostgreSQL also gives a single OUT
 // composite the same result OID; an actual record field remains one Datum.
-fn expandedType(comptime T: type) type {
+pub fn expandedType(comptime T: type) type {
     if (codec.describe(T)) |d| return if (d.kind == .named_composite) baseType(T) else void;
     const info = @typeInfo(T).@"struct";
     if (info.field_types.len == 1) {
@@ -150,11 +149,10 @@ pub inline fn setFunction(comptime name: []const u8, comptime callback: anytype)
             return 0;
         }
     };
-    fmgr.PG_FUNCTION_INFO_V1(name);
-    @export(&Wrapper.call, .{ .name = name });
+    function.exportCallback(name, &Wrapper.call);
 }
 
-fn columnOid(desc: pg.TupleDesc, column: c_int) !pg.Oid {
+pub fn columnOid(desc: pg.TupleDesc, column: c_int) !pg.Oid {
     var oid: pg.Oid = undefined;
     var typmod: i32 = undefined;
     if (!pg.pgzx_tuple_attribute(desc, column, &oid, &typmod) or oid == pg.InvalidOid or typmod != -1)
@@ -162,7 +160,7 @@ fn columnOid(desc: pg.TupleDesc, column: c_int) !pg.Oid {
     return oid;
 }
 
-fn validateDescriptor(comptime T: type, desc: pg.TupleDesc) !void {
+pub fn validateDescriptor(comptime T: type, desc: pg.TupleDesc) !void {
     const descriptors = comptime columns(T);
     if (desc == null) return error.SqlTypeMismatch;
     // Native access avoids translated flexible arrays (PG15) and bitfields
@@ -220,14 +218,9 @@ pub fn invoke(comptime callback: anytype, fcinfo: pg.FunctionCallInfo) !void {
     defer scratch.deinit();
     var sink = S.SinkType{ .store = null, .descriptor = null, .scratch = scratch.ctx, .expanded = expanded, .result_oid = declared.result_oid };
     // Decode/validate all SQL inputs before initializing output or calling Zig.
-    const call_args = try function.decodeArguments(callback, fcinfo, declared.input_oids, &sink);
+    const call_args = try function.decodeArguments(callback, fcinfo, declared.input_oids, &sink, .argument);
     try err.wrap(pg.InitMaterializedSRF, .{ fcinfo, @as(pg.uint32, pg.MAT_SRF_USE_EXPECTED_DESC | pg.MAT_SRF_BLESS) });
     sink.store = result.setResult;
     sink.descriptor = result.setDesc;
-    const Return = @typeInfo(@TypeOf(callback)).@"fn".return_type.?;
-    if (@typeInfo(Return) == .error_union) {
-        try @call(.no_suspend, callback, call_args);
-    } else {
-        @call(.no_suspend, callback, call_args);
-    }
+    try function.callChecked(void, callback, call_args);
 }

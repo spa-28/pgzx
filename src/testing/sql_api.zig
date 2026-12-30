@@ -7,6 +7,132 @@ const varlena = @import("../pgzx/sql/varlena.zig");
 const varatt = @import("../pgzx/varatt.zig");
 const mem = pgzx.mem;
 
+// Only a native exception boundary may recover a captured PostgreSQL ERROR.
+const Caught = struct {
+    const Uuid = sql.Custom(.{ .schema = "pg_catalog", .name = "uuid" }, @This());
+    pub const Value = [16]u8;
+    pub const storage: sql.StorageLayout = .{ .length = 16, .alignment = .char };
+
+    pub fn decode(_: []const u8) !Value {
+        _ = sql.Numeric.parse("bad decode") catch return @splat(0);
+        return error.ExpectedFailure;
+    }
+    pub fn encode(_: Value) ![]const u8 {
+        _ = sql.Numeric.parse("bad encode") catch return error.UnexpectedNullValue;
+        return error.ExpectedFailure;
+    }
+    fn input(_: Uuid) bool {
+        return true;
+    }
+    fn output() Uuid {
+        return .{ .value = @splat(0) };
+    }
+    fn scalar() i32 {
+        _ = sql.Numeric.parse("bad scalar") catch return 42;
+        return 0;
+    }
+    fn materialized(sink: *sql.SetOf(i32)) !void {
+        try sink.put(1);
+        _ = sql.Numeric.parse("bad set") catch return;
+    }
+    fn report(cause: bool) !void {
+        if (cause) return pgzx.elog.ErrorWithCause(@src(), error.Example, "caught cause", .{});
+        return pgzx.elog.Error(@src(), "caught report", .{});
+    }
+    fn caughtReport(cause: bool) i32 {
+        report(cause) catch return 42;
+        return 0;
+    }
+    fn rolledBack() !i32 {
+        const owner = pg.CurrentResourceOwner;
+        const parent = pg.CurrentMemoryContext;
+        try pgzx.err.wrap(pg.BeginInternalSubTransaction, .{null});
+        defer pg.CurrentResourceOwner = owner;
+        pgzx.elog.ereportNoJump(@src(), .Error, .{pgzx.elog.errmsg("handled report", .{})}) catch {
+            _ = pg.MemoryContextSwitchTo(parent);
+            const data = pg.CopyErrorData();
+            pg.FlushErrorState();
+            try pgzx.err.wrap(pg.RollbackAndReleaseCurrentSubTransaction, .{});
+            defer pg.FreeErrorData(data);
+            try std.testing.expectEqualStrings("handled report", std.mem.span(data.*.message));
+            return 42;
+        };
+        try pgzx.err.wrap(pg.RollbackAndReleaseCurrentSubTransaction, .{});
+        return error.ExpectedFailure;
+    }
+    fn staleFrame() !void {
+        const s = try pgzx.spi.connect();
+        defer pgzx.spi.finish();
+        _ = try rolledBack();
+        var rows = try s.query("SELECT 1", .{});
+        defer rows.deinit();
+    }
+    fn recovered() !i32 {
+        const s = try pgzx.spi.connect();
+        defer pgzx.spi.finish();
+        _ = try pgzx.spi.exec("DO $$ BEGIN PERFORM pg_temp.caught_scalar(); EXCEPTION WHEN SQLSTATE '22P02' THEN NULL; END $$", .{});
+        var rows = try s.queryTyped(i32, "SELECT 42", .{});
+        defer rows.deinit();
+        return (try rows.next()) orelse error.MissingRow;
+    }
+};
+
+comptime {
+    sql.function("pgzx_caught_input", Caught.input);
+    sql.function("pgzx_caught_output", Caught.output);
+    sql.function("pgzx_caught_scalar", Caught.scalar);
+    sql.setFunction("pgzx_caught_set", Caught.materialized);
+    sql.function("pgzx_caught_recovery", Caught.recovered);
+    sql.function("pgzx_caught_report", Caught.caughtReport);
+}
+
+pub fn testCaughtReportAndExplicitRollback() !void {
+    // Test the error-returning boundary directly: a stale PGErrorStack here
+    // must not reach PG_RE_THROW after the native handler consumed the report.
+    const function = @import("../pgzx/sql/function.zig");
+    const result = function.callChecked(i32, Caught.rolledBack, .{}) catch |e| {
+        if (e == error.PGErrorStack) return error.StaleErrorAfterRollback;
+        return e;
+    };
+    try std.testing.expectEqual(42, result);
+    // The old SPI frame must still refuse work, without rethrowing an empty stack.
+    try std.testing.expectError(error.SqlErrorAlreadyHandled, function.callChecked(void, Caught.staleFrame, .{}));
+    _ = try pgzx.spi.connect();
+    defer pgzx.spi.finish();
+    _ = try pgzx.spi.exec(
+        \\CREATE FUNCTION pg_temp.caught_report(boolean) RETURNS integer AS '$libdir/pgzx_unit','pgzx_caught_report' LANGUAGE C;
+        \\DO $$ DECLARE cause boolean; BEGIN
+        \\  FOREACH cause IN ARRAY ARRAY[false,true] LOOP
+        \\    BEGIN
+        \\      PERFORM pg_temp.caught_report(cause);
+        \\      RAISE EXCEPTION 'report swallowed';
+        \\    EXCEPTION WHEN SQLSTATE 'XX000' THEN
+        \\      IF SQLERRM IS DISTINCT FROM (CASE WHEN cause THEN 'caught cause: Example' ELSE 'caught report' END) THEN RAISE; END IF;
+        \\    END;
+        \\  END LOOP;
+        \\END $$;
+    , .{});
+}
+
+pub fn testCaughtCallbackErrorsAndNativeRecovery() !void {
+    const s = try pgzx.spi.connect();
+    defer pgzx.spi.finish();
+    _ = try pgzx.spi.exec(
+        \\CREATE FUNCTION pg_temp.caught_input(uuid) RETURNS boolean AS '$libdir/pgzx_unit','pgzx_caught_input' LANGUAGE C;
+        \\CREATE FUNCTION pg_temp.caught_output() RETURNS uuid AS '$libdir/pgzx_unit','pgzx_caught_output' LANGUAGE C;
+        \\CREATE FUNCTION pg_temp.caught_scalar() RETURNS integer AS '$libdir/pgzx_unit','pgzx_caught_scalar' LANGUAGE C;
+        \\CREATE FUNCTION pg_temp.caught_set() RETURNS SETOF integer AS '$libdir/pgzx_unit','pgzx_caught_set' LANGUAGE C;
+        \\CREATE FUNCTION pg_temp.caught_recovery() RETURNS integer AS '$libdir/pgzx_unit','pgzx_caught_recovery' LANGUAGE C;
+    , .{});
+    inline for (.{ "caught_input('00000000-0000-0000-0000-000000000000')", "caught_output()", "caught_scalar()", "caught_set()" }) |call| {
+        _ = try pgzx.spi.exec("DO $$ BEGIN PERFORM * FROM pg_temp." ++ call ++
+            "; RAISE EXCEPTION 'lost backend error'; EXCEPTION WHEN SQLSTATE '22P02' THEN NULL; END $$", .{});
+    }
+    var rows = try s.queryTyped(i32, "SELECT pg_temp.caught_recovery()", .{});
+    defer rows.deinit();
+    try std.testing.expectEqual(42, (try rows.next()) orelse return error.MissingRow);
+}
+
 pub fn testScalarDescriptions() !void {
     inline for (.{
         .{ bool, "boolean", pg.BOOLOID, sql.Kind.primitive },

@@ -172,6 +172,63 @@ pub fn describe(comptime T: type) ?Descriptor {
     return null;
 }
 
+/// Only custom encoders can run extension code while a result is being formed.
+/// Include nested fields without adding catalog lookups to ordinary rows.
+pub fn hasCustomEncoder(comptime T: type) bool {
+    const Base = if (@typeInfo(T) == .optional) @typeInfo(T).optional.child else T;
+    if (describe(Base)) |d| return switch (d.kind) {
+        .custom => true,
+        .array => hasCustomEncoder(Base.Element),
+        .named_composite => hasCustomEncoder(Base.RowType),
+        else => false,
+    };
+    for (@typeInfo(Base).@"struct".field_types) |Field| {
+        if (hasCustomEncoder(Field)) return true;
+    }
+    return false;
+}
+
+// A result descriptor only pins its immediate column OIDs. ALTER TYPE can
+// replace a named attribute further down without changing any parent OID.
+fn nestedFields(comptime T: type) []const Descriptor {
+    const Base = if (@typeInfo(T) == .optional) @typeInfo(T).optional.child else T;
+    const scalar = describe(Base);
+    const Row = if (scalar) |d| switch (d.kind) {
+        .array => return nestedFields(Base.Element),
+        .named_composite => Base.RowType,
+        else => return &.{},
+    } else Base;
+    var result: []const Descriptor = &.{};
+    for (@typeInfo(Row).@"struct".field_types) |F| {
+        const field = describe(F).?;
+        if (field.identity == null) continue;
+        if (scalar != null) result = result ++ .{field};
+        result = result ++ nestedFields(F);
+    }
+    return result;
+}
+
+/// Bind only the named fields hidden behind a composite, never across calls
+/// to different SQL statements. Builtin-only rows need no storage or lookups.
+pub fn NestedOids(comptime T: type) type {
+    const fields = nestedFields(T);
+    return struct {
+        oids: [fields.len]pg.Oid,
+
+        pub fn capture() !@This() {
+            var result: @This() = undefined;
+            inline for (fields, 0..) |d, i| result.oids[i] = try d.resolve();
+            return result;
+        }
+
+        pub fn validate(self: *const @This()) !void {
+            inline for (fields, 0..) |d, i| {
+                if (self.oids[i] != try d.resolve()) return error.SqlTypeMismatch;
+            }
+        }
+    };
+}
+
 pub fn resolve(comptime T: type) !pg.Oid {
     return (comptime describe(T) orelse @compileError("unsupported SQL scalar type: " ++ @typeName(T))).resolve();
 }

@@ -132,7 +132,7 @@ Prefer a [context-bound allocator][docs_MemoryContextAllocator] for buffers and 
 
 Growth stays in `memctx` even if a different context is current. Choose a parent that lives as long as the buffer, and keep `memctx` in place until the collection is done with its allocator. To allocate in an existing context instead, use `MemoryContextAllocator.init(context, .{})`; don't call `deinit` on that wrapper unless you own the context.
 
-With the default allocation flags, alignment above PostgreSQL's `MAXIMUM_ALIGNOF` requires both headers and a running server from PostgreSQL 16.15+, 17.11+, 18.5+, or a final PostgreSQL 19 release. On older releases and PostgreSQL 19 prereleases, those requests return Zig's `error.OutOfMemory` without raising a PostgreSQL error. Starting with PostgreSQL 16, a memory context allocator created with `.flags = 0` can request higher alignment on these builds, but allocation failure may raise PostgreSQL `ERROR` instead. PostgreSQL 15 does not support higher alignment.
+With the default allocation flags, alignment above PostgreSQL's `MAXIMUM_ALIGNOF` requires both headers and a running server from PostgreSQL 16.15+, 17.11+, 18.5+, or a final PostgreSQL 19 release. On older releases and PostgreSQL 19 prereleases, those requests return Zig's `error.OutOfMemory` without raising a PostgreSQL error. Starting with PostgreSQL 16, a memory context allocator created with `.flags = 0` can request higher alignment on these builds, but allocation failure may raise PostgreSQL `ERROR` instead. PostgreSQL 15 has no native over-aligned allocation API. pgzx aligns its own stream and aggregate state inside context-owned storage, so a state containing `i128` works on all supported versions. This does not change the limits on allocations made by callbacks.
 
 Slab contexts require allocations of exactly `chunk_size` bytes. pgzx rejects alignment above `MAXIMUM_ALIGNOF` on slabs regardless of flags or PostgreSQL version, because PostgreSQL would add padding to the requested size. Use an AllocSet for over-aligned or growable buffers.
 
@@ -168,6 +168,8 @@ fn myFunction(value: ?i32) ?i32 {
 The scalar mappings include PostgreSQL `integer` (`int4`) to `i32`, `text` to `[]const u8`, `bytea` to `sql.Bytea`, and `uuid` to `sql.Uuid`. The other public wrappers are `sql.Oid`, `sql.Char`, `sql.Name`, `sql.CString`, `sql.Array(T)`, `sql.Jsonb`, `sql.Numeric`, `sql.Date`, `sql.Time`, `sql.Timestamp`, `sql.TimestampTz`, `sql.Interval`, `sql.Inet`, `sql.Cidr`, and the `sql.Address` network helper. Do not substitute unsigned integers, raw `pg.Datum`, or sentinel-slice aliases for the named wrappers.
 
 `?T` represents SQL NULL, but it does not bypass type checking: pgzx resolves the expected OID before inspecting NULL or data. It accepts a domain only when its base type is exactly `T`; a mismatched typed NULL is rejected, and a NULL for non-optional `T` returns `error.UnexpectedNullValue`. To migrate a legacy registration, replace its `PG_FUNCTION_V1` call with `sql.function` and keep its handwritten `CREATE FUNCTION` declaration aligned with the callback. Optional arguments require `CALLED ON NULL INPUT`, not `STRICT`. `sql.signature` remains metadata only; leave low-level ABI callbacks on the raw path.
+
+High-level SQL registrations require C identifier symbols. `Pg_magic_func` and names starting with `_PG_` or `pg_finfo_` are reserved for PostgreSQL, not SQL callbacks. This applies to both direct registration and generated DDL.
 
 #### Native values and arrays
 
@@ -243,9 +245,9 @@ module_pathname = '$libdir/demo'
 
 Register the same declarations from the backend root with `comptime { sql.ddl.register(@import("declarations.zig").items); }`. The [external fixture declarations](ci/ddl/src/declarations.zig), [generated-install checks](ci/ddl/check.sql), and [consumer test](ci/test-ddl.sh) are executable examples. Generation refuses a manual source script with its generated filename; at the destination it accepts only identical regular-file bytes and refuses a differing file, directory, or symlink.
 
-Use `ddl.define`, `ddl.base`, `ddl.function`, `ddl.setFunction`, `ddl.aggregate`, `ddl.trigger`, and `ddl.requires` in `items`. `define` and `base` allow `.schema` identities for exact-schema objects or this extension's `.extension` identities for relocatable owned names; a foreign extension-owned definition is rejected. For a foreign type, use `ddl.requires("foreign", "fixed_schema")` and also list `foreign` in the control file's `requires`: rendered names use that fixed schema, never `search_path` or extension substitutions, and its relocation policy remains manual. The declarations module is compiled into a target object with the extension's selected target and optimization metadata; pgzx extracts its SQL bytes and rejects metadata disagreement before installation. It does not execute callbacks or import the backend root to generate SQL.
+Use `ddl.define`, `ddl.base`, `ddl.function`, `ddl.setFunction`, `ddl.streamFunction`, `ddl.aggregate`, `ddl.parallelAggregate`, `ddl.movingAggregate`, `ddl.trigger`, `ddl.eventTrigger`, `ddl.bindEventTrigger`, and `ddl.requires` in `items`. `define` and `base` allow `.schema` identities for exact-schema objects or this extension's `.extension` identities for relocatable owned names; a foreign extension-owned definition is rejected. For a foreign type, use `ddl.requires("foreign", "fixed_schema")` and also list `foreign` in the control file's `requires`: rendered names use that fixed schema, never `search_path` or extension substitutions, and its relocation policy remains manual. The declarations module is compiled into a target object with the extension's selected target and optimization metadata; pgzx extracts its SQL bytes and rejects metadata disagreement before installation. It does not execute callbacks or import the backend root to generate SQL.
 
-Generation deliberately leaves policy handwritten: keep the control file, grants, postscript, and trigger targets in your extension source. Require `plpgsql` in the control file when generating extension-local types or aggregates. A `DO` block rejects local type names that collide with `pg_catalog`. Generated aggregates qualify both support functions with the actual installation schema, even when a built-in has the same signature. Generation rejects duplicate callback symbols and SQL overloads. A named reference, including an array element, must match the declared type's category and SQL representation: enum labels, ordered composite field names and types, or base storage length and alignment. The Zig types need not be identical. `STRICT` aggregate steps require either an explicit `initial` value or a first input with the state type; optional inputs cannot be `STRICT`. `ddl.base` generates `STRICT` input and output functions, but does not infer volatility: PostgreSQL may warn about the omitted volatility, and callers must not treat those functions as immutable.
+Generation deliberately leaves policy handwritten: keep the control file, grants, postscript, and ordinary data-trigger targets in your extension source. `ddl.bindEventTrigger` is the explicit generated alternative for a database-wide event binding described below. Require `plpgsql` in the control file when generating extension-local types or aggregates. A `DO` block rejects local type names that collide with `pg_catalog`. Generated aggregates qualify both support functions with the actual installation schema, even when a built-in has the same signature. Generation rejects duplicate callback symbols and SQL overloads. A named reference, including an array element, must match the declared type's category and SQL representation: enum labels, ordered composite field names and types, or base storage length and alignment. The Zig types need not be identical. `STRICT` aggregate steps require either an explicit `initial` value or a first input with the state type; optional inputs cannot be `STRICT`. `ddl.base` generates `STRICT` input and output functions, but does not infer volatility: PostgreSQL may warn about the omitted volatility, and callers must not treat those functions as immutable.
 
 #### Sets, aggregates and triggers
 
@@ -301,9 +303,290 @@ CREATE TRIGGER check_quantity BEFORE INSERT OR UPDATE ON stock
 
 * `series(3)` emits `0`, `1`, `2`. PostgreSQL materializes the set; the sink is not an SQL parameter. For `RETURNS TABLE`, pass a named struct to `sql.SetOf` and match its fields to SQL columns **by position**. `put` copies each row. Output columns with domains or type modifiers such as `numeric(3,0)` are rejected, even for an empty set.
 * `smallest` ignores NULLs and returns NULL for empty or all-NULL input. PostgreSQL owns each group's state. Use an ordinary SQL type, not `internal`. The support functions are for ordinary aggregation, not direct calls, window execution or parallel combination.
-* `check_quantity` skips negative quantities and replaces NULL with zero. `old` and `new` read one-based columns when the corresponding row exists. Only `BEFORE ROW INSERT/UPDATE` can call `setNew`; it rejects generated columns, domains and type modifiers. Check `t.event`, `t.timing` and `t.level` when sharing callbacks. Statement triggers have no rows. PostgreSQL ignores the action for `AFTER` and statement triggers.
+* `check_quantity` skips negative quantities and replaces NULL with zero. `old` and `new` read one-based columns when the corresponding row exists. Only `BEFORE ROW INSERT/UPDATE` can call `setNew`; it rejects generated columns, domains and type modifiers. Check `t.event`, `t.timing` and `t.level` when sharing callbacks. Statement triggers have no individual `OLD`/`NEW` row. PostgreSQL ignores the action for `AFTER` and statement triggers.
 
 Stored generated columns are readable in `OLD` and in `AFTER` triggers' `NEW` rows. Reading them in `BEFORE NEW`, or reading a virtual generated column in either row, returns `error.SqlTriggerOperation` even for `?T`: an unavailable value is not SQL NULL.
+
+#### Transition tables
+
+A data-change callback can read a named `REFERENCING` transition store through `sql.Trigger`. `oldTableName()` and `newTableName()` expose optional borrowed raw aliases, not SQL text; `connectTransitions()` quotes those identifiers before reading them. On an ordinary table, the store is available only for non-constraint `AFTER` row or statement triggers: `INSERT` permits `NEW TABLE`, `DELETE` permits `OLD TABLE`, and `UPDATE` permits either or both. `BEFORE`, `INSTEAD OF`, and `TRUNCATE` triggers cannot use it; neither can `UPDATE OF` nor a multi-event trigger. A partitioned table may use transition tables only with `AFTER ... FOR EACH STATEMENT`, not `FOR EACH ROW`. An omitted `REFERENCING` clause or unavailable side is absent, not an empty table: `connectTransitions()` or the matching `oldRows`/`newRows` call rejects it. A named store can instead be present and empty.
+
+The following direct-registration example is runnable in a disposable database after installing `my_extension` at `$libdir/my_extension`. It binds the callback explicitly in SQL, sums the whole inserted statement, and writes a verifiable receipt to a temporary table.
+
+```zig
+const pgzx = @import("pgzx");
+const sql = pgzx.sql;
+
+fn auditBatch(t: *sql.Trigger) !sql.TriggerAction {
+    const tables = try t.connectTransitions();
+    defer pgzx.spi.finish();
+    var sum: i64 = 0;
+    {
+        var rows = try tables.newRows(struct { id: i32, amount: ?i32 });
+        defer rows.deinit();
+        while (try rows.next()) |row| sum += row.amount orelse 0;
+    }
+
+    const Log = struct { total: i64 };
+    var log = try tables.session.prepare(Log, "INSERT INTO pg_temp.audit_batch_log VALUES ($1)");
+    errdefer log.close() catch {};
+    _ = try log.exec(.{ .total = sum }, .{});
+    try log.close();
+    return .proceed;
+}
+
+comptime {
+    pgzx.PG_MODULE_MAGIC();
+    sql.trigger("audit_batch", auditBatch);
+}
+```
+
+```sql
+BEGIN;
+CREATE TEMP TABLE invoices (id integer PRIMARY KEY, amount integer);
+CREATE TEMP TABLE audit_batch_log (total bigint);
+CREATE FUNCTION audit_batch() RETURNS trigger
+    AS '$libdir/my_extension', 'audit_batch' LANGUAGE C;
+CREATE TRIGGER batch AFTER INSERT ON invoices
+    REFERENCING NEW TABLE AS added FOR EACH STATEMENT
+    EXECUTE FUNCTION audit_batch();
+
+INSERT INTO invoices VALUES (1, 10), (2, NULL), (3, 4);
+DO $$ BEGIN
+  IF (SELECT total FROM pg_temp.audit_batch_log) IS DISTINCT FROM 14 THEN
+    RAISE EXCEPTION 'expected transition-table sum 14';
+  END IF;
+END $$;
+ROLLBACK;
+```
+
+`newRows(T)` and `oldRows(T)` materialize typed results; struct fields match columns by position, including an empty store, and callers own decoded copies in SPI's destination context. Do not infer a row order or pair `OLD` and `NEW` by position: join them through a stable key such as `id`. These readers are not cursors; use the public session to prepare an explicit cursor when incremental reads are needed. If a relation has virtual generated columns, whole-row reads are unavailable; select a safe subset explicitly through `tables.session.queryTyped` instead.
+
+The aliases, transition handle, session, readers, local plans, and cursors are callback-scoped. Deinitialize readers, then close cursors and their local plans, before `defer pgzx.spi.finish()` finishes the transition session. `SavedPlan` ownership is backend-scoped, but a transition session cannot keep or execute one; create and use it through an ordinary nested SPI session instead.
+
+#### Event triggers
+
+An event trigger observes database DDL; it is not a row or statement data trigger, has no `OLD`/`NEW` row, and cannot replace or skip a row. `sql.eventTrigger(symbol, callback)` exports one V1 handler for handwritten SQL only: the callback is `fn (*const sql.EventTrigger) void` or `!void`, takes no SQL arguments, and the SQL function returns `event_trigger`. Exporting the function does **not** activate it.
+
+The following direct-registration example and SQL are runnable in a disposable database after installing `my_extension` at `$libdir/my_extension` as a superuser. The filtered `CREATE EVENT TRIGGER` is the explicit activation; the `NOTICE` from `CREATE TABLE` is the observable proof, and the final statements clean up both database objects.
+
+```zig
+const pgzx = @import("pgzx");
+const sql = pgzx.sql;
+
+fn audit(event: *const sql.EventTrigger) void {
+    pgzx.elog.Notice(@src(), "event: {s}\n", .{event.tag});
+}
+
+comptime {
+    pgzx.PG_MODULE_MAGIC();
+    sql.eventTrigger("audit_ddl", audit);
+}
+```
+
+```sql
+CREATE FUNCTION audit_ddl() RETURNS event_trigger
+    AS '$libdir/my_extension', 'audit_ddl' LANGUAGE C;
+CREATE EVENT TRIGGER audit_changes
+    ON ddl_command_end WHEN TAG IN ('CREATE TABLE', 'ALTER TABLE')
+    EXECUTE FUNCTION audit_ddl();
+
+CREATE TABLE audit_ddl_proof (id integer);
+-- NOTICE:  event: CREATE TABLE
+
+DO $$ BEGIN
+  IF (SELECT evtevent = 'ddl_command_end'
+             AND evttags = ARRAY['CREATE TABLE', 'ALTER TABLE']::text[]
+      FROM pg_catalog.pg_event_trigger
+      WHERE evtname = 'audit_changes') IS DISTINCT FROM true THEN
+    RAISE EXCEPTION 'event-trigger binding differs from the requested filter';
+  END IF;
+END $$;
+
+DROP TABLE audit_ddl_proof;
+DROP EVENT TRIGGER audit_changes;
+DROP FUNCTION audit_ddl();
+```
+
+`sql.EventTrigger` is invocation-local metadata: `.event`, `.tag`, `.command_tag`, and a version-dependent, read-only `.parse_tree`. Do not modify or retain the parse tree (or its children) after the callback returns. Its phase-specific typed SPI methods take a caller-owned `pgzx.spi.Session`: `commands(session)` is for `ddl_command_end`, `droppedObjects(session)` for `sql_drop`, and `rewrite(session)` for `table_rewrite`. They return typed owned copies in the session's destination context; defer each iterator's `deinit()` before `pgzx.spi.finish()`, retain neither the event, session, nor iterator after its scope, and keep copied results only while that context lives.
+
+For generated extension SQL, declare both objects in `items`; this is the alternative to the direct export and handwritten SQL above, not a second export of `audit_ddl`:
+
+```zig
+const ddl = sql.ddl;
+
+const Audit = ddl.eventTrigger("audit_ddl", "audit_ddl", audit);
+pub const items = .{
+    Audit,
+    ddl.bindEventTrigger("audit_changes", Audit, .{
+        .event = .ddl_command_end,
+        .tags = &.{ "CREATE TABLE", "ALTER TABLE" },
+    }),
+};
+```
+
+Register those `items` with `ddl.register` in the backend root. `ddl.eventTrigger` generates only the zero-argument `RETURNS event_trigger` function; `ddl.bindEventTrigger` renders its separately named, database-wide binding after other objects. A handler can have multiple bindings. Binding names are database-wide and `CREATE EVENT TRIGGER` requires a superuser, so do not treat it as schema-local extension policy.
+
+The supported events are `ddl_command_start`, `ddl_command_end`, `sql_drop`, and `table_rewrite` on PostgreSQL 15–19. `login` is available only on PostgreSQL 17–19, must be explicitly bound without tags, and is intentionally absent from the example. A failing login handler can prevent new connections; keep it brief, retain an already-open control connection for testing, and do not write on a standby. The executable [`ci/ddl/events.sql`](ci/ddl/events.sql) proof checks generated functions and filtered bindings, native DDL events, relocation, cleanup, privileges, and the separately isolated login case.
+
+#### Parallel aggregates
+
+Use `sql.parallelAggregate` to export the support roles for either an ordinary SQL-state aggregate or a managed `sql.AggregateState(T)` `internal` aggregate. The runnable SQL-state sum below ignores NULL inputs and keeps empty or all-NULL state as NULL; its exported symbols are the SQL support-function names.
+
+##### SQL-state sum (runnable)
+
+```zig
+const pgzx = @import("pgzx");
+const sql = pgzx.sql;
+
+fn step(state: ?i64, input: ?i32) ?i64 {
+    const n = input orelse return state;
+    return (state orelse 0) + @as(i64, n);
+}
+
+fn combine(left: ?i64, right: ?i64) ?i64 {
+    const r = right orelse return left;
+    return (left orelse 0) + r;
+}
+
+fn final(state: ?i64) ?i64 {
+    return state;
+}
+
+const parts = .{
+    .step = .{ .symbol = "my_sum_step", .func = step },
+    .combine = .{ .symbol = "my_sum_combine", .func = combine },
+    .final = .{ .symbol = "my_sum_final", .func = final },
+};
+
+comptime {
+    pgzx.PG_MODULE_MAGIC();
+    sql.parallelAggregate(parts);
+}
+```
+
+For handwritten SQL, declare those three support functions and an aggregate with `COMBINEFUNC`. For generated SQL, put `sql.ddl.parallelAggregate("my_sum", parts, .{ .parallel = .safe })` in `items` registered by `ddl.register` instead of direct registration, not both.
+
+Parallel aggregates default to `UNSAFE`. Set `PARALLEL = SAFE` explicitly only after the operation is safe in workers: check every callback and any SQL it executes through SPI for parallel safety. Avoid writes, temporary-table access and dependencies on leader-local state. `INITCOND`, when used for a SQL-state aggregate, must be neutral for both `step` and `combine`, because PostgreSQL also combines partial states.
+
+Use this only for associative, order-independent operations such as a sum. Order-sensitive work such as concatenation or “last” needs an order-preserving design; enabling parallelism does not make it correct. Our integration test uses a regular table rather than a `TEMP` scan and verifies `EXPLAIN (ANALYZE ...)` has launched workers, but the planner decides whether a particular query receives a parallel plan.
+
+For managed state, `sql.AggregateState(T)` is an `internal` value owned by one aggregate group, not a scalar SQL type. Do not retain its wrapper or allocator. The `step`, `combine`, and `final` roles are non-STRICT, while `serial` and `deserial` transport roles are STRICT; managed aggregates cannot have `INITCOND`.
+
+Empty managed state remains SQL NULL, and non-STRICT `combine` accepts an absent partial state. Copy input slices and nested data from the read-only right side of `combine` with the group allocator before retaining them. The [full dynamic-buffer fixture](ci/ddl/src/declarations.zig) shows `managedStep` setting `s.value` with data allocated by `s.allocator()` and `managedCombine` copying a borrowed transport buffer.
+
+Supply `serial` and `deserial` callbacks that define and validate a byte format; never serialize pointers or raw Zig struct bytes, and do not expect an automatic destructor for `T`. Its [parallel integration check](ci/ddl/parallel.sql) uses a regular table and confirms a partial/final plan with launched workers.
+
+#### Moving aggregates
+
+`sql.movingAggregate(callbacks)` exports the support callbacks for one aggregate with independent `.plain` and `.moving` branches. The `.plain` branch has `step` and `final`. If it also has `combine`, it can reuse the full public `sql.parallelAggregate` descriptor; `serial`/`deserial` are available only for a managed `internal` plain branch with `combine`. Do not export the same symbols again through `sql.aggregate` or `sql.parallelAggregate`.
+
+The moving `step` always returns a non-NULL forward state. `sql.Inverse(S)` makes removal explicit: return `.applied` with the exact replacement state, or `.restart` to make PostgreSQL recompute the frame. A Zig or PostgreSQL error remains an error; it is never a restart. PostgreSQL owns the frame and selects the branch. PostgreSQL also owns the managed-state memory context; `sql.AggregateState(T)` only exposes a wrapper and allocator for that context, so retain neither. A managed inverse mutates that value and returns `sql.Inverse(void)` (`.applied` or `.restart`). Plain and moving states (and `INITCOND`/`MINITCOND`) are independent, though inputs and results match. Both final callbacks only read their state because PostgreSQL may call them repeatedly.
+
+This direct-registration example uses a zero-initialized `i64` total. Its support symbols are distinct, and the handwritten SQL declares exactly those symbols. It intentionally has no partial-combine role; use inputs and frame sizes whose total remains in the `i64` range.
+
+```zig
+const pgzx = @import("pgzx");
+const sql = pgzx.sql;
+
+fn add(state: i64, input: i32) i64 {
+    return state + @as(i64, input);
+}
+fn remove(state: i64, input: i32) sql.Inverse(i64) {
+    return .{ .applied = state - @as(i64, input) };
+}
+fn result(state: ?i64) ?i64 {
+    return state;
+}
+
+const total_callbacks = .{
+    .plain = .{
+        .step = .{ .symbol = "example_total_plain_step", .func = add },
+        .final = .{ .symbol = "example_total_plain_final", .func = result },
+    },
+    .moving = .{
+        .step = .{ .symbol = "example_total_moving_step", .func = add },
+        .inverse = .{ .symbol = "example_total_moving_inverse", .func = remove },
+        .final = .{ .symbol = "example_total_moving_final", .func = result },
+    },
+};
+
+comptime {
+    pgzx.PG_MODULE_MAGIC();
+    sql.movingAggregate(total_callbacks);
+}
+
+// Handwritten extension SQL for the direct registration above:
+const extension_sql =
+    \\CREATE FUNCTION example_total_plain_step(bigint, integer) RETURNS bigint
+    \\    AS 'MODULE_PATHNAME', 'example_total_plain_step' LANGUAGE C IMMUTABLE STRICT;
+    \\CREATE FUNCTION example_total_plain_final(bigint) RETURNS bigint
+    \\    AS 'MODULE_PATHNAME', 'example_total_plain_final' LANGUAGE C IMMUTABLE;
+    \\CREATE FUNCTION example_total_moving_step(bigint, integer) RETURNS bigint
+    \\    AS 'MODULE_PATHNAME', 'example_total_moving_step' LANGUAGE C IMMUTABLE STRICT;
+    \\CREATE FUNCTION example_total_moving_inverse(bigint, integer) RETURNS bigint
+    \\    AS 'MODULE_PATHNAME', 'example_total_moving_inverse' LANGUAGE C IMMUTABLE STRICT;
+    \\CREATE FUNCTION example_total_moving_final(bigint) RETURNS bigint
+    \\    AS 'MODULE_PATHNAME', 'example_total_moving_final' LANGUAGE C IMMUTABLE;
+    \\CREATE AGGREGATE example_total(integer) (
+    \\    SFUNC = example_total_plain_step, STYPE = bigint,
+    \\    FINALFUNC = example_total_plain_final, FINALFUNC_MODIFY = READ_ONLY,
+    \\    INITCOND = '0', MSFUNC = example_total_moving_step,
+    \\    MINVFUNC = example_total_moving_inverse, MSTYPE = bigint,
+    \\    MFINALFUNC = example_total_moving_final, MFINALFUNC_MODIFY = READ_ONLY,
+    \\    MINITCOND = '0'
+    \\);
+    \\SELECT i, example_total(x) OVER (
+    \\    ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW
+    \\) FROM (VALUES (1, 4), (2, 8), (3, 2), (4, 5)) AS input(i, x);
+;
+```
+
+PostgreSQL can choose the plain implementation for a window, including `OVER ()`, unbounded-preceding frames, volatile input expressions, or subqueries; therefore neither an inverse call nor partial aggregation is guaranteed for every frame. Legacy `sql.aggregate`, `sql.parallelAggregate`, and their DDL registrations still reject `OVER`.
+
+For generated extension SQL, use `sql.ddl.movingAggregate(name, callbacks, options)` in an `items` declaration passed to `ddl.register`, instead of direct registration. `sql.ddl.MovingAggregateOptions` has independent `.plain` (`initial`, `step`, `final`, optional `combine`, `serial`, `deserial`) and `.moving` (`initial`, `step`, `inverse`, optional `final`) policies, plus `.parallel` (default `.unsafe`); every role policy is a `FunctionOptions`. It renders one `CREATE AGGREGATE`, including read-only final policies, and is the alternative to the handwritten SQL above. The executable [`ci/ddl/moving.sql`](ci/ddl/moving.sql) proof checks catalog policies, a separate partial/final aggregate plan with workers, and a sliding-frame result plus inverse call.
+
+#### Streaming set-returning functions
+
+`sql.streamFunction` exports a `ValuePerCall` set-returning function. Unlike materialized `sql.SetOf`/`sql.setFunction`, its factory creates state once and `next` supplies one row per request:
+
+```zig
+const pgzx = @import("pgzx");
+const sql = pgzx.sql;
+
+const Counter = struct {
+    current: i32 = 0,
+    limit: i32,
+
+    pub fn next(self: *Counter) sql.StreamStep(?i32) {
+        if (self.current >= self.limit) return .done;
+        defer self.current += 1;
+        return .{ .row = if (self.current == 1) null else self.current };
+    }
+
+    pub fn deinit(_: *Counter) void {}
+};
+
+fn countTo(n: i32) Counter {
+    return .{ .limit = n };
+}
+
+comptime {
+    sql.streamFunction("count_to", countTo);
+}
+```
+
+```sql
+CREATE FUNCTION count_to(integer) RETURNS SETOF integer
+    AS 'MODULE_PATHNAME', 'count_to' LANGUAGE C STRICT;
+SELECT * FROM count_to(3);
+```
+
+A `sql.StreamStep(?T)` with `.row = null` is a row containing SQL NULL; `.done` ends the stream. A factory may return `State` or `!State`, and `next` may return `sql.StreamStep(T)` or `!sql.StreamStep(T)`.
+
+SQL arguments and state are copied into the stream context and survive between calls; retained backing storage cannot be factory stack locals. An injected `pg.FunctionCallInfo` is valid only for the factory call and must not be retained. `next` runs in per-call memory, so do not retain its temporary values. An optional `pub fn deinit(self: *State) void` runs exactly once after state creation, including after an error or target-list `LIMIT` stops early. It must not issue SQL or SPI calls, raise a PostgreSQL error, or depend on a deleted child context.
+
+For example, `SELECT count_to(100000) LIMIT 1` can make one `next` call before cleanup. A function in `FROM` is not promised the same laziness because PostgreSQL may materialize its plan. A scalar or `sql.Composite` row is `SETOF`; an ordinary struct row is `RETURNS TABLE`, with fields mapped to columns by declaration order and SQL type. For generated extension SQL, use `ddl.streamFunction("count_to", "count_to", countTo, .{ .strict = true })` in `items` instead of the direct registration; `ddl.register` exports the symbol.
 
 ### SPI queries and ownership
 
@@ -325,6 +608,8 @@ Register cleanup in this order so Zig's reverse-order `defer` runs `rows.deinit(
 Columns are **one-based**: use `rows.get(i32, 1)` for an `int4` first column, not `i64`. Call `rows.next()` before reading: `false` means no row, whereas `(try rows.get(?i32, 1)) == null` means a present row contains SQL NULL. A non-optional read of NULL returns `error.UnexpectedNullValue`; a type mismatch returns `error.SqlTypeMismatch`, and a missing column returns `error.SPINoAttribute`, not NULL. With `queryTyped(?T, ...)`, the outer optional returned by `next()` distinguishes no row from the inner SQL NULL.
 
 `rows.get` copies reference-backed values into the session's captured caller context. The returned text above survives both `rows.deinit()` and this `finish()`, **not** a later reset or deletion of that caller context. Choose a caller context that outlives the returned data; a child session's caller may itself be an outer SPI frame. `rows.getBorrowed` returns row-scoped views that must not escape the current row: they expire at the next `next()` call (including EOF) or `deinit()`. Keep the `Rows` value in place after borrowing. Detoasting may allocate, so borrowed reads do not promise zero allocations. These are materialized SPI results, not cursor streaming.
+
+SPI statement text must not contain an embedded NUL. Queries, `spi.exec`, prepared statements and held cursor declarations return `error.InvalidSqlText` rather than executing the prefix before that byte. Bind binary data as `bytea` instead.
 
 #### Prepared statements and cursors
 
@@ -353,7 +638,202 @@ fn sumSeries(stop: i32) !i64 {
 }
 ```
 
-Fetch a positive count. Each batch owns its tuple table, and `limit` on the cursor bounds the total across batches. Closing the portal in SQL invalidates the handle: `fetch` returns `error.SPIClosed`, and neither `close` nor `finish` will close a replacement cursor with the same name. Close rows, cursor and plan in that order before `finish()`. Do not copy owning handles or use them from another session. Propagate `PGErrorStack` immediately: only PostgreSQL transaction recovery permits more commands after a backend error.
+Fetch a positive count. Each batch owns its tuple table, and `limit` on the cursor bounds the total across batches. Do not reenter the same cursor from an executor hook: navigation or close during an active operation returns `error.SPIPlanBusy`. Closing the portal in SQL invalidates the handle: `fetch` returns `error.SPIClosed`, and neither `close` nor `finish` will close a replacement cursor with the same name. Close rows, cursor, and a session-local plan in that order before `finish()`. Do not copy owning handles or use them from another session. Propagate `PGErrorStack` immediately: only PostgreSQL transaction recovery permits more commands after a backend error.
+
+A custom parameter encoder can open and finish a nested SPI session. It cannot finish the session that owns the parameters being encoded. In a transition-table session, keep `defer pgzx.spi.finish()` and propagate backend errors immediately: PostgreSQL releases the failed session on rollback so cleanup cannot mask the original SQLSTATE.
+
+#### Saved SPI plans
+
+`keep()` transfers, rather than copies, a prepared plan's native ownership to `spi.SavedPlan(Params)` and leaves the original `Plan` inert. It is an explicit retained plan, not automatic query caching: create it deliberately, do not copy it, and explicitly close it. A saved plan is backend-local and remains live through the creating SPI frame and transactions until `close()` or backend exit. Its `Rows` and forward-only `Cursor` instead belong to the supplied executing session; deinitialize rows and close cursors before that session's `finish()`. Only `keep()` transfers ownership to a saved plan.
+
+The extension function below creates the plan in one SPI session, finishes that creator, then executes it in another session. `errdefer` handles an error path, while the success path closes the saved plan before returning.
+
+```zig
+const pgzx = @import("pgzx");
+const sql = pgzx.sql;
+
+const P = struct { n: i32 };
+
+fn prepare() !pgzx.spi.SavedPlan(P) {
+    const s = try pgzx.spi.connect();
+    defer pgzx.spi.finish();
+    var p = try s.prepare(P, "SELECT $1::integer + 1");
+    return p.keep();
+}
+
+fn savedPlanAddOne(n: i32) !i32 {
+    var plan = try prepare();
+    errdefer plan.close() catch {};
+    const s = try pgzx.spi.connect();
+    defer pgzx.spi.finish();
+    var rows = try plan.queryTyped(s, i32, .{ .n = n }, .{});
+    defer rows.deinit();
+    const result = (try rows.next()) orelse return error.NoRows;
+    try plan.close();
+    return result;
+}
+
+comptime {
+    pgzx.PG_MODULE_MAGIC();
+    sql.function("saved_plan_add_one", savedPlanAddOne);
+}
+```
+
+```sql
+CREATE FUNCTION saved_plan_add_one(integer) RETURNS integer
+    AS '$libdir/my_extension', 'saved_plan_add_one' LANGUAGE C STRICT;
+
+DO $$ BEGIN
+  IF saved_plan_add_one(41) IS DISTINCT FROM 42 THEN
+    RAISE EXCEPTION 'expected saved plan result 42';
+  END IF;
+END $$;
+
+DROP FUNCTION saved_plan_add_one(integer);
+```
+
+A saved plan's `query`, `queryTyped`, `exec`, and `cursor` use the caller-supplied session's active frame. PostgreSQL owns native invalidation and replanning; `search_path` changes use its native plan-cache rules. pgzx neither caches a query automatically nor retries it. Each execution validates parameter and nested named-type identities against their exact current catalog OIDs, including typed NULL; a dropped/recreated named type requires closing the plan and preparing again.
+
+A `SavedPlan.close()` needs no active creator SPI connection and preserves a pending backend error; it is cleanup, not transaction recovery. A local `Plan.close()` remains tied to its live creator session, so do not rely on it to clean up an unusable local frame after `PGErrorStack`. Saved plans cannot be kept or executed through a `connectTransitions()` session (`error.SPITransitionPlan`); use an ordinary nested SPI session if a transition callback needs one.
+
+#### Scrollable SPI cursors
+
+`Session.prepareScroll(Params, statement)` creates a `spi.ScrollPlan(Params)` with native `SCROLL`; `keep()` transfers it to `spi.SavedScrollPlan(Params)`. Open a local plan with `plan.cursor(params, options)` or a saved one with `saved.cursor(session, params, options)` to obtain a `spi.ScrollCursor`; close the saved plan with fallible `try saved.close()`.
+
+Scrolling and `.read_only` are independent; `ScrollCursorOptions` has no cumulative `limit` because each navigation chooses its own batch.
+
+```zig
+const pgzx = @import("pgzx");
+
+fn scrollThird(stop: i32) !?i32 {
+    const s = try pgzx.spi.connect();
+    defer pgzx.spi.finish();
+    var p = try s.prepareScroll(struct { n: i32 }, "SELECT i FROM generate_series(1,$1) AS i ORDER BY i");
+    errdefer p.close() catch {};
+    var c = try p.cursor(.{ .n = stop }, .{ .read_only = true });
+    errdefer c.close() catch {};
+    const advanced = try c.move(.{ .forward = 4 });
+    const result: ?i32 = if (advanced < 3) null else blk: {
+        var rows = (try c.fetch(.{ .backward = 1 })).typed(i32);
+        defer rows.deinit();
+        break :blk try rows.next();
+    };
+    try c.close();
+    try p.close();
+    return result;
+}
+
+comptime {
+    pgzx.PG_MODULE_MAGIC();
+    pgzx.sql.function("scroll_third", scrollThird);
+}
+```
+
+```sql
+CREATE FUNCTION scroll_third(integer) RETURNS integer
+    AS '$libdir/my_extension', 'scroll_third' LANGUAGE C STRICT;
+
+DO $$ BEGIN
+  IF scroll_third(5) IS DISTINCT FROM 3 OR scroll_third(2) IS NOT NULL
+      OR scroll_third(3) IS DISTINCT FROM 3 OR scroll_third(4) IS DISTINCT FROM 3 THEN
+    RAISE EXCEPTION 'unexpected scroll_third result';
+  END IF;
+END $$;
+
+DROP FUNCTION scroll_third(integer);
+```
+
+`move(.{ .forward = 4 })` returns actual advancement. For 2 it returns 2, skips the backward fetch, and returns NULL; with exactly 3 it ends past EOF, while with 4 or 5 it lands on row 4. In every 3, 4, and 5 case, the backward fetch returns row 3.
+
+`fetch` and `move` take the same `CursorDirection`: finite `.forward` and `.backward` counts are 0 through `LONG_MAX - 1`, where zero reads or moves to the current row; `.forward_all` and `.backward_all` explicitly request ALL. `.absolute` and `.relative` accept `-LONG_MAX` through `LONG_MAX`; absolute 1 is first, -1 is last, and 0 is before first. `.relative = 0` reads or moves at the current row without changing position. An empty EOF fetch is not permanent: navigate in the other direction to read again.
+
+`move` returns the actual native `SPI_processed` count, not a position or requested distance: `MOVE ABSOLUTE 3` returns 1 when row 3 exists. `fetch` returns a `Rows` batch, and `Rows.typed(T)` transfers it to the typed iterator that must be deinitialized.
+
+PostgreSQL owns position, snapshots, and strategy: it may materialize a plan for backward scans, a negative absolute position may traverse the whole result, and ALL can materialize a large batch. pgzx neither caches rows nor replays or rewrites the statement; volatile expressions can be evaluated again. PostgreSQL rejects `SCROLL` with `FOR UPDATE` or `FOR SHARE` (`SQLSTATE 0A000`); pgzx does not fall back to `NO SCROLL`. Propagate `PGErrorStack` immediately; only PostgreSQL transaction recovery permits later commands.
+
+On PG15–19, direct writable DML `RETURNING` with `SCROLL` can expose zero result columns. pgzx closes that broken portal and returns `error.SPINotCursor` before executing writes; use an ordinary forward plan, or explicitly write `WITH changed AS (... RETURNING ...) SELECT ... FROM changed`. pgzx does not rewrite queries.
+
+A local `ScrollPlan`, its cursor, and each fetched batch are bound to their execution frame; close batches, cursor, and plan before `finish()`. A `SavedScrollPlan` is backend-local, but every cursor opened from it still belongs to the supplied active session. Do not copy owning handles. A transition-table session may use a local scroll plan, but cannot keep one or execute a saved scroll plan; use an ordinary nested session for that work.
+
+`Session.prepare` remains `NO SCROLL`: its cursor accepts only positive finite `fetch` counts, keeps its cumulative `limit`, and has no backward operations.
+
+#### Holdable SPI cursors
+
+A holdable cursor retains a particular portal and its position across SPI frames and a successful commit in the same backend. Transaction pooling cannot guarantee that later calls use the same backend. A saved plan instead retains a plan for later executions; it does not retain a cursor or its results. Store the single-owner handle in backend-local storage that outlives each call, and do not copy it or transfer it between backends.
+
+Build the following Zig source as the `my_extension` library using your pgzx extension project's build, and install it as `$libdir/my_extension`. Run the SQL in one connection to a disposable database. Each function opens a fresh SPI frame; `hold_stop` explicitly closes the portal.
+
+```zig
+const pgzx = @import("pgzx");
+const sql = pgzx.sql;
+
+var held: ?pgzx.spi.HoldCursor = null;
+
+fn holdStart(n: i32) !void {
+    if (held != null) return error.CursorAlreadyOpen;
+    const s = try pgzx.spi.connect();
+    defer pgzx.spi.finish();
+    held = try s.openHold(struct { n: i32 },
+        "SELECT i FROM generate_series(1, $1) AS i ORDER BY i", .{ .n = n });
+}
+
+fn holdNext() !?i32 {
+    const s = try pgzx.spi.connect();
+    defer pgzx.spi.finish();
+    if (held) |*cursor| {
+        var rows = (try cursor.fetch(s, 1)).typed(i32);
+        defer rows.deinit();
+        return try rows.next();
+    }
+    return error.NoCursor;
+}
+
+fn holdStop() !void {
+    const s = try pgzx.spi.connect();
+    defer pgzx.spi.finish();
+    if (held) |*cursor| {
+        try cursor.close(s);
+        held = null;
+    }
+}
+
+comptime {
+    pgzx.PG_MODULE_MAGIC();
+    sql.function("hold_start", holdStart);
+    sql.function("hold_next", holdNext);
+    sql.function("hold_stop", holdStop);
+}
+```
+
+```sql
+CREATE FUNCTION hold_start(integer) RETURNS void
+    AS '$libdir/my_extension', 'hold_start' LANGUAGE C STRICT VOLATILE;
+CREATE FUNCTION hold_next() RETURNS integer
+    AS '$libdir/my_extension', 'hold_next' LANGUAGE C VOLATILE;
+CREATE FUNCTION hold_stop() RETURNS void
+    AS '$libdir/my_extension', 'hold_stop' LANGUAGE C VOLATILE;
+
+BEGIN;
+SELECT hold_start(4);
+SELECT hold_next(); -- 1
+COMMIT;
+SELECT hold_next(); -- 2
+SELECT hold_stop();
+
+DROP FUNCTION hold_start(integer);
+DROP FUNCTION hold_next();
+DROP FUNCTION hold_stop();
+```
+
+`openHold(Params, statement, params)` opens a forward-only `spi.HoldCursor`; `fetch(session, count)` requires a positive count below `LONG_MAX`. `openHoldScroll` opens a `spi.HoldScrollCursor` with `fetch(session, direction)` and `move(session, direction)` using the `CursorDirection` rules above. Both bind struct or tuple parameters in declaration order as `$1`, `$2`, and so on; use `struct {}` and `.{}` for no parameters. Values are bound, not interpolated. The query must be a single cursor-compatible SELECT; PostgreSQL rejects row locking, data-modifying CTEs, direct DML RETURNING, and restricted execution contexts. Opening uses a utility command, so call it in a context that permits it; do not mark these functions read-only or immutable.
+
+Utility hooks must not replace the portal while `DECLARE` is running. pgzx rejects a replacement with different statement text without closing it, but cannot distinguish a substitution that retains the same declaration text.
+
+Each operation requires a current healthy ordinary SPI session, not a transition-table session. Deinitialize each fetched batch before finishing its frame; a typed iterator owns the transferred batch. Copies belong to that session's destination context, and borrowed values cannot outlive their row. SQL NULL is not EOF. A held handle does not retain the session or its rows.
+
+The first successful commit persists the portal and its position; a rollback of the creating transaction or savepoint invalidates it. A later rollback does not rewind a persisted cursor; navigation follows PostgreSQL's native portal semantics. SQL `CLOSE`, `CLOSE ALL`, `DISCARD ALL`, or disconnect also releases it. Close explicitly when finished: SPI finish alone does not close a held portal. An invalidated handle cannot fetch; closing it is harmless. In this example, call `hold_stop()` after invalidation to clear the optional before opening another cursor. Propagate `PGErrorStack` immediately and let PostgreSQL recover the transaction.
+
+At commit PostgreSQL materializes outstanding forward-only rows; a scrollable cursor may rewind and materialize the whole result, re-evaluating volatile expressions already read. Prefer forward-only for volatile queries, or commit before the first scroll fetch. Commit can be expensive, consume memory, or spill to temporary files; a small fetch size does not bound that work. Use SQL `LIMIT` to bound the result.
 
 ### Testing your extension
 
@@ -389,13 +869,15 @@ Note that you can only call the `pgzx.testing.registerTests` function once per e
 }
 ```
 
-To run pgzx's unit and regression tests, use `./ci/run.sh` after selecting and preparing the local PostgreSQL installation. The script starts a temporary PostgreSQL instance reachable only through its private Unix socket. To use the root `zig build unit` target directly, pass `-Dtest-socket` with the socket directory of a disposable instance:
+To run pgzx's unit and regression tests, use `./ci/run.sh` after selecting and preparing the local PostgreSQL installation. The script runs the unit and SQL suites on two fresh clusters with private Unix sockets: first without the server opt-in, then with the extra fixtures enabled. To use the root `zig build unit` target directly, pass `-Dtest-socket` with the socket directory of a disposable instance:
 
 ```sh
 zig build unit -p "$PG_HOME" -Dtest-socket="$PGHOST"
 ```
 
-The target installs the test extension, calls `SELECT run_tests();`, and runs the SQL regressions in a dedicated database that `pg_regress` recreates. Do not point it at a shared PostgreSQL instance. To include the libpq tests for asynchronous commands, cancellation and reconnection in a manual run, start the disposable postmaster with `PGZX_TEST_DISPOSABLE=1` in its environment and create a `pgzx_reset_wait` fixture database. For shared state tests, run `zig build install-unit -p "$PG_HOME"` before starting the server and preload `pgzx_unit` via `shared_preload_libraries`. `./ci/run.sh` prepares all of these fixtures automatically.
+The target installs the test extension, calls `SELECT run_tests();`, and runs the SQL regressions in a dedicated database that `pg_regress` recreates. Do not point it at a shared PostgreSQL instance.
+
+The manual run works without `PGZX_TEST_DISPOSABLE`. To also exercise catalog changes, the one named-type transition fixture, stream layout changes, database-wide event triggers and the extra libpq tests, start the disposable **postmaster** with `PGZX_TEST_DISPOSABLE=1` and create the `pgzx_reset_wait` database for the reconnect test. The named-type fixture creates a schema; the remaining transition fixtures use temporary objects and run without this opt-in. Setting the flag only on Zig or `psql` does not enable these fixtures. For shared state tests, run `zig build install-unit -p "$PG_HOME"` before starting the server and preload `pgzx_unit` via `shared_preload_libraries`. `./ci/run.sh` prepares all of these fixtures automatically.
 
 ## Status/Roadmap
 
@@ -444,13 +926,19 @@ To reserve space for a default-layout shared table on PostgreSQL 15–19, use `p
   * [x] [Multidimensional arrays](#native-values-and-arrays) with lower bounds and nullable elements
   * [x] [Opt-in target-object generated extension SQL](#opt-in-generated-extension-sql), catalog-collision guards and an external consumer fixture
   * [x] [Materialized set-returning functions, ordinary aggregates and row/statement triggers](#sets-aggregates-and-triggers)
+  * [x] [Parallel aggregates](#parallel-aggregates), including SQL-state and managed `internal` state
+  * [x] [Moving aggregates](#moving-aggregates), with independent plain/moving state, explicit inverse restart, and generated DDL
+  * [x] [ValuePerCall streaming set-returning functions](#streaming-set-returning-functions)
+  * [x] [Event triggers](#event-triggers), typed metadata, typed SPI projections, and explicit generated bindings
   * [x] [SPI sessions](#spi-queries-and-ownership), caller-owned results, row-scoped borrowed reads, mixed scalar rows and session-scoped prepared queries/cursors
   * [x] Preserve PostgreSQL errors and SQLSTATE across Zig cleanup
   * [x] Compile a standalone extension and reject unsupported signatures in CI
-* Future server callback work
-  * [ ] ValuePerCall SRFs, parallel and moving aggregates, event triggers and transition tables
-* Future SPI work
-  * [ ] Saved plans plus bidirectional and holdable cursors
+* Server callbacks
+  * [x] [Transition tables](#transition-tables), typed materialized reads and explicit SPI transition sessions
+* SPI plans and cursors
+  * [x] [Saved SPI plans](#saved-spi-plans)
+  * [x] [Scrollable SPI cursors](#scrollable-spi-cursors)
+  * [x] [Holdable SPI cursors](#holdable-spi-cursors)
 * Development environment
   * [x] Repeat the [PostgreSQL source build](#postgres-debug-build) from a pinned release tag (`REL_18_4`) and run a test extension on both installations.
   * [x] Compile example extensions against PostgreSQL server headers

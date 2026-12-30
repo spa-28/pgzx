@@ -190,8 +190,13 @@ pub const Conn = struct {
         }
     }
 
+    fn checkStatement(stmt: []const u8) error{SendFailed}!void {
+        if (std.mem.findScalar(u8, stmt, 0) != null) return error.SendFailed;
+    }
+
     pub fn exec(self: *const Self, stmt: [:0]const u8, args: anytype) !Result {
         if (args.len == 0) {
+            try checkStatement(stmt);
             const rc = pg.PQsendQuery(self.conn, stmt);
             if (rc == 0) {
                 pqError(@src(), self.conn) catch |e| return e;
@@ -223,6 +228,7 @@ pub const Conn = struct {
     }
 
     pub fn execParams(self: *const Self, command: [:0]const u8, params: PGQueryParams) !Result {
+        try checkStatement(command);
         const rc = pg.PQsendQueryParams(
             self.conn,
             command,
@@ -295,6 +301,7 @@ pub const Conn = struct {
     /// Send a query with parameters. We assume that the values are encoded in
     /// text format.
     pub fn sendQueryParams(self: *const Self, stmt: [:0]const u8, params: PGQueryParams) !void {
+        try checkStatement(stmt);
         std.log.info("conn '{*}' sendQueryParams: {s}", .{ self.conn, stmt });
 
         const n = params.values.len;
@@ -332,7 +339,7 @@ pub const Conn = struct {
 
     /// Send exactly `stmt`; reject embedded NULs instead of silently truncating SQL.
     pub fn sendQuery(self: *const Self, stmt: []const u8) !void {
-        if (std.mem.findScalar(u8, stmt, 0) != null) return Error.SendFailed;
+        try checkStatement(stmt);
         const stmt_z = try self.allocator.dupeSentinel(u8, stmt, 0);
         defer self.allocator.free(stmt_z);
         if (pg.PQsendQuery(self.conn, stmt_z.ptr) == 0) {
@@ -959,6 +966,10 @@ pub const TestSuite_PQ = struct {
         try conn.setNonBlocking(true);
 
         try std.testing.expectError(error.SendFailed, conn.sendQuery("SELECT 1\x00/0"));
+        try std.testing.expectError(error.SendFailed, conn.exec("SELECT 1\x00 WHERE false", .{}));
+        const stmt = "SELECT $1::integer\x00 WHERE false";
+        try std.testing.expectError(error.SendFailed, conn.execCommand(stmt, .{@as(i32, 1)}));
+        try std.testing.expectError(error.SendFailed, conn.sendCommand(stmt, .{@as(i32, 1)}));
         try conn.sendQuery("SELECT 42/0"[0.."SELECT 42".len]);
         try std.testing.expectError(error.PGErrorStack, conn.sendQuery("SELECT 2"));
         pg.FlushErrorState();

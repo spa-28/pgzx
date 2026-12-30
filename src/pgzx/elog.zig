@@ -532,7 +532,7 @@ pub fn Error(src: SourceLocation, comptime fmt: []const u8, args: anytype) error
         sendElog(src, pg.ERROR, fmt, args);
         unreachable;
     } else {
-        return error.PGErrorStack;
+        return errctx.errorValue();
     }
 }
 
@@ -547,7 +547,7 @@ pub fn ErrorWithCause(src: SourceLocation, cause: anyerror, comptime fmt: []cons
         sendElogWithCause(src, pg.ERROR, cause, fmt, args);
         unreachable;
     } else {
-        return error.PGErrorStack;
+        return errctx.errorValue();
     }
 }
 

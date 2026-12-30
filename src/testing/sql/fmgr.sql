@@ -696,6 +696,116 @@ END $$;
 ROLLBACK;
 
 BEGIN;
+CREATE FUNCTION pgzx_partial_step(bigint,integer) RETURNS bigint AS '$libdir/pgzx_unit' LANGUAGE C PARALLEL SAFE;
+CREATE FUNCTION pgzx_partial_merge(bigint,bigint) RETURNS bigint AS '$libdir/pgzx_unit' LANGUAGE C PARALLEL SAFE;
+CREATE FUNCTION pgzx_partial_final(bigint) RETURNS bigint AS '$libdir/pgzx_unit' LANGUAGE C PARALLEL SAFE;
+CREATE AGGREGATE pgzx_partial_sum(integer) (SFUNC=pgzx_partial_step,STYPE=bigint,COMBINEFUNC=pgzx_partial_merge,FINALFUNC=pgzx_partial_final,PARALLEL=SAFE);
+CREATE FUNCTION pgzx_partial_text_step(text,text) RETURNS text AS '$libdir/pgzx_unit' LANGUAGE C PARALLEL SAFE;
+CREATE FUNCTION pgzx_partial_text_merge(text,text) RETURNS text AS '$libdir/pgzx_unit' LANGUAGE C PARALLEL SAFE;
+CREATE FUNCTION pgzx_partial_text_final(text) RETURNS text AS '$libdir/pgzx_unit' LANGUAGE C PARALLEL SAFE;
+CREATE AGGREGATE pgzx_partial_max(text) (SFUNC=pgzx_partial_text_step,STYPE=text,COMBINEFUNC=pgzx_partial_text_merge,FINALFUNC=pgzx_partial_text_final,PARALLEL=SAFE);
+DO $$
+BEGIN
+  IF (SELECT pgzx_partial_sum(x) FROM (SELECT NULL::integer x WHERE false) v) IS DISTINCT FROM
+       (SELECT sum(x) FROM (SELECT NULL::integer x WHERE false) v)
+     OR (SELECT pgzx_partial_sum(x) FROM (VALUES (NULL::integer),(NULL)) v(x)) IS DISTINCT FROM
+       (SELECT sum(x) FROM (VALUES (NULL::integer),(NULL)) v(x))
+     OR (SELECT pgzx_partial_sum(x) FROM (VALUES (1),(NULL),(4)) v(x)) IS DISTINCT FROM
+       (SELECT sum(x) FROM (VALUES (1),(NULL),(4)) v(x))
+     OR EXISTS (SELECT FROM (SELECT g,pgzx_partial_sum(x) got,sum(x) expected FROM
+       (VALUES (1,1),(1,NULL),(1,4),(2,NULL),(2,NULL),(3,-7),(3,2)) v(g,x) GROUP BY g) checks WHERE got IS DISTINCT FROM expected)
+     OR EXISTS (SELECT FROM (SELECT g,pgzx_partial_max(x) got,max(x) expected FROM
+       (VALUES (1,'alpha'::text),(1,NULL),(1,'zebra'),(2,NULL),(2,'beta')) v(g,x) GROUP BY g) checks WHERE got IS DISTINCT FROM expected)
+  THEN RAISE EXCEPTION 'parallel aggregate SQL state differs'; END IF;
+END $$;
+CREATE FUNCTION pgzx_partial_wrong_step(bigint,text) RETURNS bigint AS '$libdir/pgzx_unit','pgzx_partial_step' LANGUAGE C;
+CREATE AGGREGATE pgzx_partial_wrong(text) (SFUNC=pgzx_partial_wrong_step,STYPE=bigint,COMBINEFUNC=pgzx_partial_merge,FINALFUNC=pgzx_partial_final);
+DO $$
+DECLARE q text;
+BEGIN
+  FOREACH q IN ARRAY ARRAY['SELECT pgzx_partial_step(NULL,NULL)','SELECT pgzx_partial_merge(NULL,NULL)','SELECT pgzx_partial_final(NULL)'] LOOP
+    BEGIN EXECUTE q; RAISE EXCEPTION 'direct partial support call accepted: %',q;
+    EXCEPTION WHEN feature_not_supported THEN
+      IF SQLERRM IS DISTINCT FROM 'SQL conversion failed: SqlAggregateContext' THEN RAISE; END IF;
+    END;
+  END LOOP;
+  BEGIN PERFORM pgzx_partial_wrong('not an integer'); RAISE EXCEPTION 'wrong partial declaration accepted';
+  EXCEPTION WHEN datatype_mismatch THEN NULL; END;
+END $$;
+CREATE TABLE pgzx_partial_input(x integer);
+INSERT INTO pgzx_partial_input SELECT CASE WHEN i%97=0 THEN NULL ELSE i END FROM generate_series(1,100000) i;
+ANALYZE pgzx_partial_input;
+SET LOCAL max_parallel_workers_per_gather=2;
+SET LOCAL min_parallel_table_scan_size=0;
+SET LOCAL parallel_setup_cost=0;
+SET LOCAL parallel_tuple_cost=0;
+SELECT pgzx_partial_sum(x) FROM pgzx_partial_input;
+ROLLBACK;
+
+BEGIN;
+CREATE FUNCTION pgzx_managed_step(internal,integer) RETURNS internal AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_managed_merge(internal,internal) RETURNS internal AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_managed_final(internal) RETURNS bigint AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_managed_serial(internal) RETURNS bytea AS '$libdir/pgzx_unit' LANGUAGE C STRICT;
+CREATE FUNCTION pgzx_managed_deserial(bytea,internal) RETURNS internal AS '$libdir/pgzx_unit' LANGUAGE C STRICT;
+CREATE AGGREGATE pgzx_managed_sum(integer) (SFUNC=pgzx_managed_step,STYPE=internal,COMBINEFUNC=pgzx_managed_merge,FINALFUNC=pgzx_managed_final,SERIALFUNC=pgzx_managed_serial,DESERIALFUNC=pgzx_managed_deserial,PARALLEL=SAFE);
+CREATE FUNCTION pgzx_managed_fail_step(internal,integer) RETURNS internal AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE AGGREGATE pgzx_managed_error(integer) (SFUNC=pgzx_managed_fail_step,STYPE=internal,FINALFUNC=pgzx_managed_final);
+CREATE FUNCTION pgzx_managed_cleaned() RETURNS boolean AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_managed_wrong_step(internal,text) RETURNS internal AS '$libdir/pgzx_unit','pgzx_managed_step' LANGUAGE C;
+CREATE AGGREGATE pgzx_managed_wrong(text) (SFUNC=pgzx_managed_wrong_step,STYPE=internal,FINALFUNC=pgzx_managed_final);
+CREATE FUNCTION pgzx_managed_wrong_final(internal) RETURNS text AS '$libdir/pgzx_unit','pgzx_managed_final' LANGUAGE C;
+CREATE AGGREGATE pgzx_managed_wrong_result(integer) (SFUNC=pgzx_managed_step,STYPE=internal,FINALFUNC=pgzx_managed_wrong_final);
+CREATE FUNCTION pgzx_managed_direct_step(bigint,integer) RETURNS bigint AS '$libdir/pgzx_unit','pgzx_managed_step' LANGUAGE C;
+CREATE FUNCTION pgzx_managed_direct_merge(bigint,bigint) RETURNS bigint AS '$libdir/pgzx_unit','pgzx_managed_merge' LANGUAGE C;
+CREATE FUNCTION pgzx_managed_direct_final(bigint) RETURNS bigint AS '$libdir/pgzx_unit','pgzx_managed_final' LANGUAGE C;
+CREATE FUNCTION pgzx_managed_direct_serial(bigint) RETURNS bytea AS '$libdir/pgzx_unit','pgzx_managed_serial' LANGUAGE C;
+CREATE FUNCTION pgzx_managed_direct_deserial(bytea,bigint) RETURNS bigint AS '$libdir/pgzx_unit','pgzx_managed_deserial' LANGUAGE C;
+DO $$
+DECLARE q text; mode integer; attempt integer; code text;
+BEGIN
+  IF (SELECT pgzx_managed_sum(x) FROM (SELECT NULL::integer x WHERE false) v) IS NOT NULL
+     OR (SELECT pgzx_managed_sum(x) FROM (VALUES (NULL::integer),(NULL)) v(x)) IS NOT NULL
+     OR EXISTS (SELECT FROM (SELECT g,pgzx_managed_sum(x) got,sum(x) expected FROM
+       (VALUES (1,1),(1,NULL),(1,4),(2,NULL),(2,NULL),(3,-7),(3,2)) v(g,x) GROUP BY GROUPING SETS ((g),())) checks WHERE got IS DISTINCT FROM expected)
+  THEN RAISE EXCEPTION 'managed groups, NULL or empty state differs'; END IF;
+  FOREACH q IN ARRAY ARRAY['SELECT pgzx_managed_direct_step(NULL,NULL)','SELECT pgzx_managed_direct_merge(NULL,NULL)',
+      'SELECT pgzx_managed_direct_final(NULL)','SELECT pgzx_managed_direct_serial(1)','SELECT pgzx_managed_direct_deserial(decode(''37'',''hex''),0)',
+      'SELECT pgzx_managed_sum(x) OVER () FROM (VALUES (1)) v(x)'] LOOP
+    BEGIN EXECUTE q; RAISE EXCEPTION 'inappropriate managed support call accepted: %',q;
+    EXCEPTION WHEN feature_not_supported THEN
+      IF SQLERRM IS DISTINCT FROM 'SQL conversion failed: SqlAggregateContext' THEN RAISE; END IF;
+    END;
+  END LOOP;
+  FOREACH q IN ARRAY ARRAY['SELECT pgzx_managed_wrong(NULL::text)','SELECT pgzx_managed_wrong_result(1)'] LOOP
+    BEGIN EXECUTE q; RAISE EXCEPTION 'invalid managed metadata accepted: %',q;
+    EXCEPTION WHEN datatype_mismatch THEN NULL; END;
+  END LOOP;
+  FOR attempt IN 1..4 LOOP
+    FOR mode IN 0..4 LOOP
+      code := (ARRAY['XX000','22P02','22012','22P02','22P02'])[mode+1];
+      BEGIN PERFORM pgzx_managed_error(mode); RAISE EXCEPTION 'missing managed callback error';
+      EXCEPTION WHEN OTHERS THEN IF SQLSTATE IS DISTINCT FROM code THEN RAISE; END IF; END;
+      IF pgzx_managed_cleaned() IS NOT TRUE THEN RAISE EXCEPTION 'managed callback skipped Zig defer'; END IF;
+      IF (SELECT pgzx_managed_sum(x) FROM (VALUES (1),(NULL),(4)) v(x)) IS DISTINCT FROM 5::bigint
+      THEN RAISE EXCEPTION 'managed recovery failed'; END IF;
+    END LOOP;
+  END LOOP;
+END $$;
+CREATE TABLE pgzx_managed_input(x integer);
+INSERT INTO pgzx_managed_input SELECT CASE WHEN i%97=0 THEN NULL ELSE i END FROM generate_series(1,20000) i;
+ANALYZE pgzx_managed_input;
+SET LOCAL max_parallel_workers_per_gather=2;
+SET LOCAL min_parallel_table_scan_size=0;
+SET LOCAL parallel_setup_cost=0;
+SET LOCAL parallel_tuple_cost=0;
+DO $$ BEGIN
+  IF (SELECT pgzx_managed_sum(x) FROM pgzx_managed_input) IS DISTINCT FROM (SELECT sum(x) FROM pgzx_managed_input)
+  THEN RAISE EXCEPTION 'managed partial sum differs'; END IF;
+END $$;
+ROLLBACK;
+
+BEGIN;
 CREATE FUNCTION pgzx_trigger_change() RETURNS trigger AS '$libdir/pgzx_unit' LANGUAGE C;
 CREATE FUNCTION pgzx_trigger_edit() RETURNS trigger AS '$libdir/pgzx_unit' LANGUAGE C;
 CREATE FUNCTION pgzx_trigger_delete() RETURNS trigger AS '$libdir/pgzx_unit' LANGUAGE C;
@@ -1204,3 +1314,1392 @@ BEGIN
   EXCEPTION WHEN SQLSTATE '22023' THEN NULL; END;
 END $$;
 ROLLBACK;
+
+BEGIN;
+CREATE FUNCTION pgzx_stream_series(integer) RETURNS SETOF integer AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_stream_repeat(text,integer) RETURNS SETOF text AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_stream_failing(integer) RETURNS SETOF text AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_stream_factory_failure() RETURNS SETOF integer AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_stream_borrowed() RETURNS SETOF jsonb AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_stream_nullable(integer) RETURNS SETOF integer AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_stream_reset() RETURNS void AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_stream_counts() RETURNS text AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_stream_growth() RETURNS bigint AS '$libdir/pgzx_unit' LANGUAGE C;
+DO $$
+BEGIN
+  PERFORM pgzx_stream_reset();
+  PERFORM pgzx_stream_series(100000) LIMIT 1;
+  IF pgzx_stream_counts() IS DISTINCT FROM '1/1/1' THEN RAISE EXCEPTION 'LIMIT counts: %',pgzx_stream_counts(); END IF;
+  PERFORM pgzx_stream_reset();
+  IF (SELECT array_agg(v) IS NOT DISTINCT FROM ARRAY[2,NULL,0] FROM pgzx_stream_series(3) v) IS NOT TRUE THEN RAISE EXCEPTION 'NULL row confused with EOF'; END IF;
+  IF pgzx_stream_counts() IS DISTINCT FROM '1/4/1' THEN RAISE EXCEPTION 'exhaustion counts: %',pgzx_stream_counts(); END IF;
+  PERFORM pgzx_stream_reset();
+  PERFORM pgzx_stream_series(0);
+  IF pgzx_stream_counts() IS DISTINCT FROM '1/1/1' THEN RAISE EXCEPTION 'empty counts: %',pgzx_stream_counts(); END IF;
+  PERFORM pgzx_stream_reset();
+  PERFORM pgzx_stream_series(1), pgzx_stream_series(3);
+  IF pgzx_stream_counts() IS DISTINCT FROM '2/6/2' THEN RAISE EXCEPTION 'instance counts: %',pgzx_stream_counts(); END IF;
+  PERFORM pgzx_stream_reset();
+  PERFORM n, pgzx_stream_series(n) FROM (VALUES (0),(1),(2)) s(n);
+  IF pgzx_stream_counts() IS DISTINCT FROM '3/6/3' THEN RAISE EXCEPTION 'rescan counts: %',pgzx_stream_counts(); END IF;
+  IF EXISTS (SELECT FROM pgzx_stream_nullable(NULL)) THEN RAISE EXCEPTION 'non-strict NULL factory'; END IF;
+END $$;
+CREATE FUNCTION pgzx_stream_wrong_result(integer) RETURNS SETOF text AS '$libdir/pgzx_unit','pgzx_stream_series' LANGUAGE C;
+CREATE FUNCTION pgzx_stream_wrong_input(text) RETURNS SETOF integer AS '$libdir/pgzx_unit','pgzx_stream_series' LANGUAGE C;
+CREATE FUNCTION pgzx_stream_wrong_arity() RETURNS SETOF integer AS '$libdir/pgzx_unit','pgzx_stream_series' LANGUAGE C;
+CREATE FUNCTION pgzx_stream_not_set(integer) RETURNS integer AS '$libdir/pgzx_unit','pgzx_stream_series' LANGUAGE C;
+CREATE FUNCTION pgzx_stream_strict(integer) RETURNS SETOF integer AS '$libdir/pgzx_unit','pgzx_stream_nullable' LANGUAGE C STRICT;
+CREATE DOMAIN pgzx_stream_positive AS integer CHECK (VALUE > 0);
+CREATE FUNCTION pgzx_stream_domain(integer) RETURNS SETOF pgzx_stream_positive AS '$libdir/pgzx_unit','pgzx_stream_series' LANGUAGE C;
+CREATE FUNCTION pgzx_stream_from_domain(pgzx_stream_positive) RETURNS SETOF integer AS '$libdir/pgzx_unit','pgzx_stream_series' LANGUAGE C;
+DO $$
+DECLARE q text;
+BEGIN
+  PERFORM pgzx_stream_reset();
+  FOREACH q IN ARRAY ARRAY[
+    'SELECT * FROM pgzx_stream_wrong_result(0)', 'SELECT pgzx_stream_wrong_result(0)',
+    'SELECT * FROM pgzx_stream_wrong_input(NULL)', 'SELECT pgzx_stream_wrong_input(NULL)',
+    'SELECT * FROM pgzx_stream_wrong_arity()', 'SELECT pgzx_stream_wrong_arity()',
+    'SELECT pgzx_stream_not_set(0)', 'SELECT * FROM pgzx_stream_strict(1)', 'SELECT pgzx_stream_strict(1)',
+    'SELECT * FROM pgzx_stream_domain(0)', 'SELECT pgzx_stream_domain(0)'
+  ] LOOP
+    BEGIN EXECUTE q; RAISE EXCEPTION 'invalid stream declaration accepted: %',q;
+    EXCEPTION WHEN SQLSTATE '42804' THEN NULL; END;
+    IF pgzx_stream_counts() IS DISTINCT FROM '0/0/0' THEN RAISE EXCEPTION 'validation entered factory: %',q; END IF;
+  END LOOP;
+  IF (SELECT array_agg(v) FROM pgzx_stream_from_domain(3) v) IS DISTINCT FROM ARRAY[2,NULL,0] THEN RAISE EXCEPTION 'input domain rejected'; END IF;
+  BEGIN PERFORM pgzx_stream_series(NULL); RAISE EXCEPTION 'required NULL accepted'; EXCEPTION WHEN SQLSTATE '22004' THEN NULL; END;
+END $$;
+DO $$
+DECLARE mode integer; q text; expected text; message text; counts text; kind integer;
+BEGIN
+  FOR mode IN 0..7 LOOP
+    -- A caught numeric error still wins over EOF, fallback state or a new Zig error.
+    kind := CASE WHEN mode >= 4 THEN 1 ELSE mode END;
+    expected := (ARRAY['XX000','22P02','22021','22012'])[kind+1];
+    message := (ARRAY['Unexpected error: StreamCallbackFailed','invalid input syntax for type numeric: "invalid stream numeric"',
+      'SQL conversion failed: InvalidSqlText','division by zero'])[kind+1];
+    counts := CASE mode WHEN 6 THEN '1/0/1' WHEN 7 THEN '1/0/0' ELSE '1/2/1' END;
+    FOREACH q IN ARRAY ARRAY[format('SELECT * FROM pgzx_stream_failing(%s)',mode),format('SELECT pgzx_stream_failing(%s)',mode)] LOOP
+      PERFORM pgzx_stream_reset();
+      BEGIN EXECUTE q; RAISE EXCEPTION 'stream error swallowed';
+      EXCEPTION WHEN OTHERS THEN IF SQLSTATE IS DISTINCT FROM expected OR SQLERRM IS DISTINCT FROM message THEN RAISE; END IF; END;
+      IF pgzx_stream_counts() IS DISTINCT FROM counts THEN RAISE EXCEPTION 'error cleanup counts for mode %: %',mode,pgzx_stream_counts(); END IF;
+      IF (SELECT count(*) FROM pgzx_stream_series(2)) <> 2 THEN RAISE EXCEPTION 'stream failed after error'; END IF;
+    END LOOP;
+  END LOOP;
+  PERFORM pgzx_stream_reset();
+  BEGIN PERFORM pgzx_stream_factory_failure(); RAISE EXCEPTION 'factory error swallowed';
+  EXCEPTION WHEN SQLSTATE 'XX000' THEN IF SQLERRM IS DISTINCT FROM 'Unexpected error: StreamFactoryFailed' THEN RAISE; END IF; END;
+  IF pgzx_stream_counts() IS DISTINCT FROM '1/0/0' THEN RAISE EXCEPTION 'failed factory deinitialized: %',pgzx_stream_counts(); END IF;
+  PERFORM pgzx_stream_reset();
+  BEGIN PERFORM pgzx_stream_borrowed(); RAISE EXCEPTION 'borrowed JSONB accepted';
+  EXCEPTION WHEN SQLSTATE '22023' THEN NULL; END;
+  IF pgzx_stream_counts() IS DISTINCT FROM '1/1/1' THEN RAISE EXCEPTION 'borrowed cleanup counts: %',pgzx_stream_counts(); END IF;
+  IF (SELECT count(*) FROM pgzx_stream_series(2)) <> 2 THEN RAISE EXCEPTION 'stream failed after borrowed error'; END IF;
+END $$;
+CREATE TEMP TABLE pgzx_stream_toast(c text,x text);
+ALTER TABLE pgzx_stream_toast ALTER c SET STORAGE MAIN;
+ALTER TABLE pgzx_stream_toast ALTER c SET COMPRESSION pglz;
+ALTER TABLE pgzx_stream_toast ALTER x SET STORAGE EXTERNAL;
+INSERT INTO pgzx_stream_toast VALUES(repeat('x',65536),repeat('x',65536));
+CREATE FUNCTION pgzx_stream_storage(text) RETURNS integer AS '$libdir/pgzx_unit','pgzx_storage_kind' LANGUAGE C STRICT;
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pgzx_stream_toast WHERE pgzx_stream_storage(c)=2 AND pgzx_stream_storage(x)=3) THEN RAISE EXCEPTION 'TOAST fixture not toasted'; END IF;
+  PERFORM pgzx_stream_reset();
+  IF (SELECT sum(length(v)) FROM pgzx_stream_repeat(repeat('x',65536),128) v) IS DISTINCT FROM 8388608::bigint
+     OR (SELECT sum(length(v)) FROM (SELECT pgzx_stream_repeat(c,128) v FROM pgzx_stream_toast) t) IS DISTINCT FROM 8388608::bigint
+     OR (SELECT sum(length(v)) FROM (SELECT pgzx_stream_repeat(x,128) v FROM pgzx_stream_toast) t) IS DISTINCT FROM 8388608::bigint THEN
+    RAISE EXCEPTION 'copied TOAST input or repeated output differs';
+  END IF;
+  IF pgzx_stream_counts() IS DISTINCT FROM '3/387/3' OR pgzx_stream_growth() > 65536 THEN RAISE EXCEPTION 'multi-call growth or cleanup: %',pgzx_stream_counts(); END IF;
+END $$;
+ROLLBACK;
+
+-- Gate only the opt-in fixtures. CI checks the decision, never supplies it.
+CREATE FUNCTION pg_temp.pgzx_test_disposable() RETURNS boolean AS '$libdir/pgzx_unit' LANGUAGE C;
+\set pgzx_disposable false
+SELECT pg_temp.pgzx_test_disposable() AS pgzx_disposable \gset
+\getenv pgzx_expected PGZX_EXPECT_DISPOSABLE
+\if :{?pgzx_expected}
+SELECT 1 / (:'pgzx_disposable'::boolean = :'pgzx_expected'::boolean)::int AS marker_matches \gset
+\endif
+-- Stream physical layouts: scalar OUT, expanded named values and real records.
+\if :pgzx_disposable
+BEGIN;
+CREATE FUNCTION pgzx_stream_disposable() RETURNS void AS '$libdir/pgzx_unit' LANGUAGE C;
+DO $$ BEGIN PERFORM pgzx_stream_disposable(); END $$;
+CREATE SCHEMA a;
+CREATE TYPE a.pair AS (n integer,t text);
+CREATE TYPE a.stream_box AS (p a.pair);
+CREATE TYPE a.stream_positional AS (n integer,t text);
+CREATE TYPE a.stream_bad AS (n integer,label varchar(8));
+CREATE TYPE a.stream_dropped AS (n integer,label text,extra text);
+ALTER TYPE a.stream_dropped DROP ATTRIBUTE extra;
+CREATE FUNCTION pgzx_stream_reset() RETURNS void AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_stream_counts() RETURNS text AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_stream_table(integer) RETURNS TABLE(n integer,label text) AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_stream_one(integer) RETURNS TABLE(n integer) AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_stream_pair(a.pair) RETURNS SETOF a.pair AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_stream_wrapped(a.pair) RETURNS TABLE(p a.pair) AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_stream_record(a.pair) RETURNS SETOF record AS '$libdir/pgzx_unit','pgzx_stream_wrapped' LANGUAGE C;
+CREATE FUNCTION pgzx_stream_nested(a.pair,text[]) RETURNS TABLE(p a.pair,texts text[]) AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_stream_box(a.stream_box) RETURNS SETOF a.stream_box AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_stream_changed(integer) RETURNS SETOF a.stream_box AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_stream_changed_factory(integer) RETURNS SETOF a.stream_box AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_stream_changed_fields(integer) RETURNS SETOF record AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_stream_positional(boolean) RETURNS SETOF a.stream_positional AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_stream_changed_out(integer) RETURNS TABLE(p a.pair) AS '$libdir/pgzx_unit','pgzx_stream_changed_fields' LANGUAGE C;
+CREATE FUNCTION pgzx_stream_borrowed_fields() RETURNS TABLE(p a.pair,texts text[]) AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_stream_bad(integer) RETURNS SETOF a.stream_bad AS '$libdir/pgzx_unit','pgzx_stream_table' LANGUAGE C;
+CREATE FUNCTION pgzx_stream_dropped(integer) RETURNS SETOF a.stream_dropped AS '$libdir/pgzx_unit','pgzx_stream_table' LANGUAGE C;
+CREATE FUNCTION pgzx_stream_bad_record(integer) RETURNS SETOF record AS '$libdir/pgzx_unit','pgzx_stream_table' LANGUAGE C;
+DO $$
+BEGIN
+  IF (SELECT array_agg(n ORDER BY n) FROM pgzx_stream_table(2)) IS DISTINCT FROM ARRAY[0,1]
+     OR (SELECT array_agg(label ORDER BY n) FROM pgzx_stream_table(2)) IS DISTINCT FROM ARRAY[NULL,'first']::text[]
+     OR (SELECT array_agg(label ORDER BY label) FROM (SELECT (pgzx_stream_table(2)).label AS label) t) IS DISTINCT FROM ARRAY['first',NULL]::text[]
+     OR (SELECT count(*) FROM pgzx_stream_table(0)) <> 0
+     OR (SELECT array_agg(n) FROM pgzx_stream_one(1)) IS DISTINCT FROM ARRAY[1,1]
+     OR (SELECT array_agg(n) FROM (SELECT pgzx_stream_one(1) n) t) IS DISTINCT FROM ARRAY[1,1]
+     OR (SELECT count(*) FROM (SELECT pgzx_stream_one(NULL) n) t WHERE n IS NOT DISTINCT FROM NULL) <> 2 THEN
+    RAISE EXCEPTION 'table/scalar OUT physical values differ';
+  END IF;
+  IF (SELECT array_agg(n) FROM pgzx_stream_pair(ROW(7,'first')::a.pair)) IS DISTINCT FROM ARRAY[7,7]
+     OR (SELECT array_agg(t) FROM pgzx_stream_pair(ROW(7,'first')::a.pair)) IS DISTINCT FROM ARRAY['first','first']
+     OR (SELECT array_agg(n) FROM pgzx_stream_wrapped(ROW(7,'first')::a.pair)) IS DISTINCT FROM ARRAY[7,7]
+     OR (SELECT array_agg(p) FROM pgzx_stream_record(ROW(7,'first')) AS r(p a.pair)) IS DISTINCT FROM ARRAY[ROW(7,'first')::a.pair,ROW(7,'first')::a.pair] THEN
+    RAISE EXCEPTION 'expanded composite or one-column record differs';
+  END IF;
+  IF (SELECT count(*) FROM (SELECT pgzx_stream_pair(ROW(NULL,NULL)) p) t WHERE p IS DISTINCT FROM NULL) <> 2
+     OR (SELECT count(*) FROM (SELECT pgzx_stream_pair(NULL) p) t WHERE p IS NOT DISTINCT FROM NULL) <> 2
+     OR (SELECT count(*) FROM (SELECT pgzx_stream_wrapped(ROW(NULL,NULL)) p) t WHERE p IS DISTINCT FROM NULL) <> 2
+     OR (SELECT count(*) FROM (SELECT pgzx_stream_wrapped(NULL) p) t WHERE p IS NOT DISTINCT FROM NULL) <> 2
+     OR (SELECT count(*) FROM pgzx_stream_record(ROW(NULL,NULL)) AS r(p a.pair) WHERE p IS DISTINCT FROM NULL) <> 2
+     OR (SELECT count(*) FROM pgzx_stream_record(NULL) AS r(p a.pair) WHERE p IS NOT DISTINCT FROM NULL) <> 2 THEN
+    RAISE EXCEPTION 'SQL NULL confused with all-null composite fields';
+  END IF;
+  IF (SELECT count(*) FROM (SELECT pgzx_stream_box(ROW(ROW(7,'first')::a.pair)) b) t WHERE (b).p IS NOT DISTINCT FROM ROW(7,'first')::a.pair) <> 2
+     OR (SELECT count(*) FROM (SELECT pgzx_stream_box(NULL) b) t WHERE b IS NOT DISTINCT FROM NULL) <> 2 THEN
+    RAISE EXCEPTION 'optional nested named value differs';
+  END IF;
+END $$;
+CREATE TEMP TABLE pgzx_stream_nested_toast(p a.pair,texts text[]);
+ALTER TABLE pgzx_stream_nested_toast ALTER p SET STORAGE EXTERNAL;
+ALTER TABLE pgzx_stream_nested_toast ALTER texts SET STORAGE EXTERNAL;
+INSERT INTO pgzx_stream_nested_toast VALUES(ROW(7,repeat('x',65536)),ARRAY['first',NULL,repeat('x',65536)]);
+DO $$
+BEGIN
+  IF (SELECT count(*) FROM pgzx_stream_nested_toast t, LATERAL pgzx_stream_nested(t.p,t.texts) r
+      WHERE r.p IS NOT DISTINCT FROM t.p AND r.texts IS NOT DISTINCT FROM t.texts) <> 2
+     OR (SELECT count(*) FROM pgzx_stream_nested_toast t, LATERAL (SELECT pgzx_stream_nested(t.p,t.texts) r) v
+         WHERE (r).p IS NOT DISTINCT FROM t.p AND (r).texts IS NOT DISTINCT FROM t.texts) <> 2 THEN
+    RAISE EXCEPTION 'retained composite or nested text array changed after requests';
+  END IF;
+END $$;
+DO $$
+DECLARE q text;
+BEGIN
+  FOREACH q IN ARRAY ARRAY[
+    'SELECT * FROM pgzx_stream_bad(0)', 'SELECT pgzx_stream_bad(0)',
+    'SELECT * FROM pgzx_stream_dropped(0)', 'SELECT pgzx_stream_dropped(0)',
+    'SELECT * FROM pgzx_stream_bad_record(0) AS r(n integer,label varchar(8))',
+    'SELECT * FROM pgzx_stream_bad_record(0) AS r(n integer,label integer)',
+    'SELECT * FROM pgzx_stream_bad_record(0) AS r(n integer)',
+    'SELECT * FROM pgzx_stream_record(NULL) AS r(p text)'
+  ] LOOP
+    PERFORM pgzx_stream_reset();
+    BEGIN EXECUTE q; RAISE EXCEPTION 'invalid stream layout accepted: %',q;
+    EXCEPTION WHEN SQLSTATE '42804' THEN IF SQLERRM IS DISTINCT FROM 'SQL conversion failed: SqlTypeMismatch' THEN RAISE; END IF; END;
+    IF pgzx_stream_counts() IS DISTINCT FROM '0/0/0' THEN RAISE EXCEPTION 'bad layout entered factory/next: %',q; END IF;
+  END LOOP;
+  BEGIN PERFORM pgzx_stream_borrowed_fields(); RAISE EXCEPTION 'borrowed composite field accepted';
+  EXCEPTION WHEN SQLSTATE '22023' THEN IF SQLERRM IS DISTINCT FROM 'SQL conversion failed: BorrowedResult' THEN RAISE; END IF; END;
+END $$;
+DO $$
+DECLARE mode integer; q text;
+BEGIN
+  FOR mode IN 0..1 LOOP
+    FOREACH q IN ARRAY ARRAY[format('SELECT pgzx_stream_changed(%s)',mode),format('SELECT * FROM pgzx_stream_changed(%s)',mode)] LOOP
+      PERFORM pgzx_stream_reset();
+      BEGIN EXECUTE q; RAISE EXCEPTION 'stale nested layout accepted even for NULL';
+      EXCEPTION WHEN SQLSTATE '42804' THEN IF SQLERRM IS DISTINCT FROM 'SQL conversion failed: SqlTypeMismatch' THEN RAISE; END IF; END;
+      IF pgzx_stream_counts() IS DISTINCT FROM '1/1/0' THEN RAISE EXCEPTION 'stale layout callback counts: %',pgzx_stream_counts(); END IF;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY[format('SELECT pgzx_stream_changed_factory(%s)',mode),format('SELECT * FROM pgzx_stream_changed_factory(%s)',mode)] LOOP
+      PERFORM pgzx_stream_reset();
+      BEGIN EXECUTE q; RAISE EXCEPTION 'factory-side stale layout reached next';
+      EXCEPTION WHEN SQLSTATE '42804' THEN IF SQLERRM IS DISTINCT FROM 'SQL conversion failed: SqlTypeMismatch' THEN RAISE; END IF; END;
+      IF pgzx_stream_counts() IS DISTINCT FROM '1/0/0' THEN RAISE EXCEPTION 'bad factory layout entered next: %',pgzx_stream_counts(); END IF;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY[format('SELECT * FROM pgzx_stream_changed_fields(%s) AS r(p a.pair)',mode),
+      format('SELECT pgzx_stream_changed_out(%s)',mode),format('SELECT * FROM pgzx_stream_changed_out(%s)',mode)] LOOP
+      PERFORM pgzx_stream_reset();
+      BEGIN EXECUTE q; RAISE EXCEPTION 'stale NULL/borrowed field accepted';
+      EXCEPTION WHEN SQLSTATE '42804' THEN IF SQLERRM IS DISTINCT FROM 'SQL conversion failed: SqlTypeMismatch' THEN RAISE; END IF; END;
+      IF pgzx_stream_counts() IS DISTINCT FROM '1/1/0' THEN RAISE EXCEPTION 'stale field callback counts: %',pgzx_stream_counts(); END IF;
+    END LOOP;
+  END LOOP;
+END $$;
+CREATE TYPE a.stream_encoded AS (t text, b bytea);
+CREATE FUNCTION pgzx_stream_encoded(boolean) RETURNS SETOF a.stream_encoded AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_stream_named_encoded(boolean) RETURNS SETOF a.stream_encoded AS '$libdir/pgzx_unit' LANGUAGE C;
+DO $$
+DECLARE f text; q text; good boolean;
+BEGIN
+  FOREACH f IN ARRAY ARRAY['pgzx_stream_encoded','pgzx_stream_named_encoded'] LOOP
+    FOREACH q IN ARRAY ARRAY[format('SELECT %I(true) LIMIT 1',f),format('SELECT * FROM %I(true) LIMIT 1',f)] LOOP
+      BEGIN EXECUTE q; RAISE EXCEPTION 'encoder changed the output descriptor: %',q;
+      EXCEPTION WHEN SQLSTATE '42804' THEN IF SQLERRM IS DISTINCT FROM 'SQL conversion failed: SqlTypeMismatch' THEN RAISE; END IF; END;
+    END LOOP;
+    EXECUTE format('SELECT t=''example'' AND b=''ok''::bytea FROM %I(false)', f) INTO STRICT good;
+    IF good IS DISTINCT FROM true THEN RAISE EXCEPTION 'bad stream after encoder failure: %',f; END IF;
+  END LOOP;
+END $$;
+CREATE TYPE a.flag AS ENUM ('ok');
+CREATE TYPE a.inner_pair AS (e a.flag, b bytea);
+CREATE TYPE a.outer_pair AS (i a.inner_pair, b bytea);
+CREATE FUNCTION pgzx_stream_nested_encoder(integer) RETURNS SETOF a.outer_pair AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_nested_scalar(integer) RETURNS a.outer_pair AS '$libdir/pgzx_unit' LANGUAGE C;
+DO $$
+DECLARE q text; original oid := 'a.flag'::regtype;
+BEGIN
+  FOR mode IN 1..3 LOOP
+    FOREACH q IN ARRAY ARRAY['SELECT pgzx_nested_scalar($1)', 'SELECT pgzx_stream_nested_encoder($1) LIMIT 1',
+                            'SELECT * FROM pgzx_stream_nested_encoder($1) LIMIT 1'] LOOP
+      CONTINUE WHEN mode = 3 AND q = 'SELECT pgzx_nested_scalar($1)'; -- factory only
+      BEGIN EXECUTE q USING mode; RAISE EXCEPTION 'nested enum replacement accepted: %, mode %',q,mode;
+      EXCEPTION WHEN SQLSTATE '42804' THEN IF SQLERRM IS DISTINCT FROM 'SQL conversion failed: SqlTypeMismatch' THEN RAISE; END IF; END;
+    END LOOP;
+    IF to_regtype('a.flag')::oid IS DISTINCT FROM original OR (SELECT (i).e::text FROM pgzx_stream_nested_encoder(0)) IS DISTINCT FROM 'ok' THEN
+      RAISE EXCEPTION 'nested encoder recovery failed';
+    END IF;
+  END LOOP;
+END $$;
+DO $$
+DECLARE in_factory boolean; q text;
+BEGIN
+  FOREACH in_factory IN ARRAY ARRAY[false,true] LOOP
+    FOREACH q IN ARRAY ARRAY[format('SELECT pgzx_stream_positional(%L) LIMIT 1',in_factory),
+      format('SELECT * FROM pgzx_stream_positional(%L) LIMIT 1',in_factory)] LOOP
+      PERFORM pgzx_stream_reset();
+      BEGIN EXECUTE q; RAISE EXCEPTION 'changed native positional descriptor accepted';
+      EXCEPTION WHEN SQLSTATE '42804' THEN IF SQLERRM IS DISTINCT FROM 'SQL conversion failed: SqlTypeMismatch' THEN RAISE; END IF; END;
+      IF pgzx_stream_counts() IS DISTINCT FROM (CASE WHEN in_factory THEN '1/0/0' ELSE '1/1/0' END) THEN
+        RAISE EXCEPTION 'native positional layout callback counts: %',pgzx_stream_counts();
+      END IF;
+    END LOOP;
+  END LOOP;
+END $$;
+ROLLBACK;
+\endif
+
+-- SQL-4C: PostgreSQL selects the branch and owns inverse restart/replay.
+BEGIN;
+CREATE FUNCTION pgzx_win_add(integer,integer) RETURNS integer AS '$libdir/pgzx_unit' LANGUAGE C STRICT;
+CREATE FUNCTION pgzx_win_final(integer) RETURNS integer AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_win_enter(integer,integer) RETURNS integer AS '$libdir/pgzx_unit' LANGUAGE C STRICT;
+CREATE FUNCTION pgzx_win_leave(integer,integer) RETURNS integer AS '$libdir/pgzx_unit' LANGUAGE C STRICT;
+CREATE FUNCTION pgzx_win_reset(boolean) RETURNS void AS '$libdir/pgzx_unit' LANGUAGE C VOLATILE;
+CREATE FUNCTION pgzx_win_count(integer) RETURNS integer AS '$libdir/pgzx_unit' LANGUAGE C VOLATILE;
+CREATE AGGREGATE pgzx_win(integer) (SFUNC=pgzx_win_add,STYPE=integer,FINALFUNC=pgzx_win_final,MSFUNC=pgzx_win_enter,MINVFUNC=pgzx_win_leave,MSTYPE=integer);
+DO $$
+DECLARE restart boolean; differences bigint;
+BEGIN
+  FOREACH restart IN ARRAY ARRAY[false,true] LOOP
+    PERFORM pgzx_win_reset(restart);
+    WITH v AS (SELECT i,i AS x FROM generate_series(1,8) i),
+      w AS (SELECT i,pgzx_win(x) OVER (ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) got FROM v)
+    SELECT count(*) INTO differences FROM w WHERE got IS DISTINCT FROM (SELECT sum(x) FROM v WHERE v.i BETWEEN w.i-2 AND w.i);
+    IF differences <> 0 OR pgzx_win_count(0) <> 0 OR pgzx_win_count(1) <= 0 OR pgzx_win_count(2) <= 0
+       OR pgzx_win_count(3) <> restart::integer OR pgzx_win_count(4) <> restart::integer THEN
+      RAISE EXCEPTION 'moving values, branch, applied inverse or retained-row replay differs';
+    END IF;
+  END LOOP;
+  PERFORM pgzx_win_reset(false);
+  IF (SELECT pgzx_win(x) FROM (VALUES (1),(NULL),(4)) v(x)) IS DISTINCT FROM 5
+     OR (SELECT pgzx_win(x) FROM (SELECT 1 x WHERE false) v) IS NOT NULL
+     OR (SELECT pgzx_win(x) FROM (VALUES (NULL::integer),(NULL)) v(x)) IS NOT NULL
+     OR pgzx_win_count(0) <= 0 OR pgzx_win_count(1) <> 0 THEN RAISE EXCEPTION 'plain NULL/empty sum differs'; END IF;
+END $$;
+DO $$
+DECLARE frame text; predicate text; differences bigint;
+BEGIN
+  FOR frame,predicate IN SELECT * FROM (VALUES
+    ('ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW','v.i BETWEEN w.i-2 AND w.i'),
+    ('ORDER BY i ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING','v.i BETWEEN w.i-2 AND w.i-1'),
+    ('ORDER BY i ROWS CURRENT ROW','v.i=w.i'),
+    ('ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW','v.i BETWEEN w.i-2 AND w.i-1'),
+    ('ORDER BY k RANGE BETWEEN 1 PRECEDING AND CURRENT ROW','v.k BETWEEN w.k-1 AND w.k'),
+    ('ORDER BY k GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW','v.k BETWEEN w.k-1 AND w.k'),
+    ('ORDER BY k RANGE BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE GROUP','v.k=w.k-1'),
+    ('ORDER BY k GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE TIES','v.k=w.k-1 OR v.i=w.i')
+  ) cases(f,p) LOOP
+    EXECUTE format('WITH v AS (SELECT i,(i-1)/2 k,x FROM (VALUES (1,1),(2,NULL),(3,2),(4,0),(5,5),(6,NULL),(7,-3),(8,8)) t(i,x)),
+      w AS (SELECT i,k,pgzx_win(x) OVER (%s) got FROM v)
+      SELECT count(*) FROM w WHERE got IS DISTINCT FROM (SELECT sum(x) FROM v WHERE %s)',frame,predicate) INTO differences;
+    IF differences <> 0 THEN RAISE EXCEPTION 'frame recomputation differs: %',frame; END IF;
+  END LOOP;
+  WITH v AS (SELECT i,i%2 p,i x FROM generate_series(1,16) i),
+    w AS (SELECT i,p,pgzx_win(x) OVER (PARTITION BY p ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) a,
+      pgzx_win(x) OVER (PARTITION BY p ORDER BY i ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING) b FROM v)
+  SELECT count(*) INTO differences FROM w WHERE a IS DISTINCT FROM (SELECT sum(x) FROM v WHERE v.p=w.p AND v.i BETWEEN w.i-4 AND w.i)
+    OR b IS DISTINCT FROM (SELECT sum(x) FROM v WHERE v.p=w.p AND v.i BETWEEN w.i AND w.i+2);
+  IF differences <> 0 THEN RAISE EXCEPTION 'partitions or simultaneous aggregates differ'; END IF;
+  PERFORM pgzx_win_reset(false);
+  IF (SELECT array_agg(got ORDER BY i) FROM (SELECT i,pgzx_win(x) FILTER (WHERE i%2=1)
+      OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) got FROM (VALUES (1,1),(2,NULL),(3,3),(4,NULL),(5,5)) v(i,x)) w)
+      IS DISTINCT FROM ARRAY[1,1,3,3,5] OR pgzx_win_count(2) <> 0 OR pgzx_win_count(3) <> 0 THEN
+    RAISE EXCEPTION 'last included input must reset without inverse';
+  END IF;
+  IF (SELECT array_agg(got ORDER BY i) FROM (SELECT i,pgzx_win(x) FILTER (WHERE false)
+      OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) got FROM (VALUES (1,1),(2,NULL),(3,3)) v(i,x)) w)
+      IS DISTINCT FROM ARRAY[NULL,NULL,NULL]::integer[] THEN RAISE EXCEPTION 'fully filtered empty frames differ'; END IF;
+END $$;
+DO $$
+DECLARE expression text; differences bigint;
+BEGIN
+  FOREACH expression IN ARRAY ARRAY['i','i + (random()*0)::integer','CASE WHEN i IN (SELECT 0) THEN 0 ELSE i END'] LOOP
+    PERFORM pgzx_win_reset(false);
+    EXECUTE format('WITH w AS (SELECT i,pgzx_win(%s) OVER (ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) got FROM generate_series(1,8) i)
+      SELECT count(*) FROM w WHERE got IS DISTINCT FROM (SELECT sum(x) FROM generate_series(greatest(1,w.i-2),w.i) x)',expression) INTO differences;
+    IF differences <> 0 THEN RAISE EXCEPTION 'fallback values differ: %',expression; END IF;
+    IF expression <> 'i' AND (pgzx_win_count(0) <= 0 OR pgzx_win_count(1) <> 0 OR pgzx_win_count(2) <> 0) THEN
+      RAISE EXCEPTION 'volatile/subplan input did not use plain branch: %',expression;
+    END IF;
+  END LOOP;
+  PERFORM pgzx_win_reset(false);
+  IF EXISTS (SELECT FROM (SELECT pgzx_win(x) OVER () got FROM (VALUES (1),(NULL),(4)) v(x)) w WHERE got IS DISTINCT FROM 5)
+     OR pgzx_win_count(0) <= 0 OR pgzx_win_count(1) <> 0 THEN RAISE EXCEPTION 'OVER () plain fallback differs'; END IF;
+  PERFORM pgzx_win_reset(false);
+  IF EXISTS (SELECT FROM (SELECT i,pgzx_win(i) OVER (ORDER BY i ROWS UNBOUNDED PRECEDING) got FROM generate_series(1,8) i) w
+      WHERE got IS DISTINCT FROM (SELECT sum(x) FROM generate_series(1,w.i) x))
+     OR pgzx_win_count(0) <= 0 OR pgzx_win_count(1) <> 0 THEN RAISE EXCEPTION 'cumulative plain fallback differs'; END IF;
+  PERFORM pgzx_win_reset(false);
+  PERFORM got FROM (SELECT pgzx_win(i) OVER (ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) got FROM generate_series(1,100000) i) w LIMIT 2;
+  IF pgzx_win_count(0) <> 0 OR pgzx_win_count(1) <= 0 OR pgzx_win_count(1) >= 100 THEN RAISE EXCEPTION 'early LIMIT consumed the partition'; END IF;
+END $$;
+CREATE FUNCTION pgzx_win_nullable_add(integer,integer) RETURNS integer AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_win_nullable_result(integer) RETURNS integer AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_win_nullable_enter(integer,integer) RETURNS integer AS '$libdir/pgzx_unit' LANGUAGE C STRICT;
+CREATE FUNCTION pgzx_win_nullable_leave(integer,integer) RETURNS integer AS '$libdir/pgzx_unit' LANGUAGE C STRICT;
+CREATE FUNCTION pgzx_win_nullable_final(integer) RETURNS integer AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE AGGREGATE pgzx_win_nullable(integer) (SFUNC=pgzx_win_nullable_add,STYPE=integer,FINALFUNC=pgzx_win_nullable_result,MSFUNC=pgzx_win_nullable_enter,MINVFUNC=pgzx_win_nullable_leave,MSTYPE=integer,MFINALFUNC=pgzx_win_nullable_final);
+DO $$
+BEGIN
+  IF (SELECT pgzx_win_nullable(x) FROM (VALUES (1),(NULL),(4)) v(x)) IS DISTINCT FROM 5
+     OR (SELECT pgzx_win_nullable(x) FROM (SELECT NULL::integer x WHERE false) v) IS NOT NULL
+     OR (SELECT pgzx_win_nullable(x) FROM (VALUES (NULL::integer),(NULL)) v(x)) IS NOT NULL
+     OR EXISTS (WITH v AS (SELECT * FROM (VALUES (1,NULL::integer),(2,NULL),(3,2),(4,0),(5,5),(6,NULL)) t(i,x)),
+       w AS (SELECT i,pgzx_win_nullable(x) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) got FROM v)
+       SELECT FROM w WHERE got IS DISTINCT FROM (SELECT sum(x) FROM v WHERE v.i BETWEEN w.i-1 AND w.i)) THEN
+    RAISE EXCEPTION 'nullable plain result, non-null moving output or optional final differs';
+  END IF;
+END $$;
+CREATE FUNCTION pgzx_win_wide_plain(integer,integer) RETURNS integer AS '$libdir/pgzx_unit' LANGUAGE C STRICT;
+CREATE FUNCTION pgzx_win_combine(integer,integer) RETURNS integer AS '$libdir/pgzx_unit' LANGUAGE C STRICT;
+CREATE FUNCTION pgzx_win_wide_result(integer) RETURNS integer AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_win_wide_enter(bigint,integer) RETURNS bigint AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_win_wide_leave(bigint,integer) RETURNS bigint AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_win_wide_final(bigint) RETURNS integer AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE AGGREGATE pgzx_win_wide(integer) (SFUNC=pgzx_win_wide_plain,STYPE=integer,COMBINEFUNC=pgzx_win_combine,FINALFUNC=pgzx_win_wide_result,MSFUNC=pgzx_win_wide_enter,MINVFUNC=pgzx_win_wide_leave,MSTYPE=bigint,MFINALFUNC=pgzx_win_wide_final);
+CREATE FUNCTION pgzx_win_text_add(text,text) RETURNS text AS '$libdir/pgzx_unit' LANGUAGE C STRICT;
+CREATE FUNCTION pgzx_win_text_result(text) RETURNS text AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_win_text_enter(text,text) RETURNS text AS '$libdir/pgzx_unit' LANGUAGE C STRICT;
+CREATE FUNCTION pgzx_win_text_leave(text,text) RETURNS text AS '$libdir/pgzx_unit' LANGUAGE C STRICT;
+CREATE FUNCTION pgzx_win_text_final(text) RETURNS text AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE AGGREGATE pgzx_win_text(text) (SFUNC=pgzx_win_text_add,STYPE=text,FINALFUNC=pgzx_win_text_result,MSFUNC=pgzx_win_text_enter,MINVFUNC=pgzx_win_text_leave,MSTYPE=text,MFINALFUNC=pgzx_win_text_final);
+CREATE TEMP TABLE pgzx_win_toast(i integer,x text);
+ALTER TABLE pgzx_win_toast ALTER COLUMN x SET STORAGE EXTERNAL;
+INSERT INTO pgzx_win_toast SELECT i,CASE WHEN i%7=0 THEN NULL ELSE repeat(i::text,2000) END FROM generate_series(1,1000) i;
+DO $$
+BEGIN
+  IF EXISTS (WITH v AS (SELECT i FROM generate_series(1,30) i),
+      w AS (SELECT i,pgzx_win_wide(i) OVER (ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) got FROM v)
+      SELECT FROM w WHERE got IS DISTINCT FROM (SELECT sum(i) FROM v WHERE v.i BETWEEN w.i-2 AND w.i)) THEN
+    RAISE EXCEPTION 'independent states or optional moving final differs';
+  END IF;
+  IF EXISTS (WITH w AS (SELECT i,pgzx_win_text(x) OVER (ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) got FROM pgzx_win_toast)
+      SELECT FROM w WHERE got IS DISTINCT FROM (SELECT string_agg(x,'' ORDER BY i) FROM pgzx_win_toast v WHERE v.i BETWEEN w.i-2 AND w.i)) THEN
+    RAISE EXCEPTION 'by-reference moving state differs';
+  END IF;
+END $$;
+CREATE AGGREGATE pgzx_win_wrong_enter(integer) (SFUNC=pgzx_win_enter,STYPE=integer,INITCOND='0');
+CREATE AGGREGATE pgzx_win_wrong_leave(integer) (SFUNC=pgzx_win_leave,STYPE=integer,INITCOND='0');
+CREATE AGGREGATE pgzx_win_combine_probe(integer) (SFUNC=pgzx_win_combine,STYPE=integer,INITCOND='0');
+CREATE FUNCTION pgzx_win_bad_inverse(bigint,integer) RETURNS bigint AS '$libdir/pgzx_unit','pgzx_win_leave' LANGUAGE C;
+CREATE AGGREGATE pgzx_win_bad_inverse(integer) (SFUNC=pgzx_win_wide_enter,STYPE=bigint,FINALFUNC=pgzx_win_wide_final,MSFUNC=pgzx_win_wide_enter,MINVFUNC=pgzx_win_bad_inverse,MSTYPE=bigint,MFINALFUNC=pgzx_win_wide_final);
+CREATE FUNCTION pgzx_win_bad_final(integer) RETURNS text AS '$libdir/pgzx_unit','pgzx_win_final' LANGUAGE C;
+CREATE AGGREGATE pgzx_win_bad_result(integer) (SFUNC=pgzx_win_add,STYPE=integer,FINALFUNC=pgzx_win_bad_final,MSFUNC=pgzx_win_enter,MINVFUNC=pgzx_win_leave,MSTYPE=integer,MFINALFUNC=pgzx_win_bad_final);
+CREATE FUNCTION pgzx_win_bad_step(text,text) RETURNS text AS '$libdir/pgzx_unit','pgzx_win_enter' LANGUAGE C STRICT;
+CREATE AGGREGATE pgzx_win_bad_step(text) (SFUNC=pgzx_win_text_add,STYPE=text,FINALFUNC=pgzx_win_text_result,MSFUNC=pgzx_win_bad_step,MINVFUNC=pgzx_win_text_leave,MSTYPE=text,MFINALFUNC=pgzx_win_text_final);
+CREATE FUNCTION pgzx_win_old_step(bigint,integer) RETURNS bigint AS '$libdir/pgzx_unit','pgzx_step' LANGUAGE C;
+CREATE FUNCTION pgzx_win_old_final(bigint) RETURNS bigint AS '$libdir/pgzx_unit','pgzx_final' LANGUAGE C;
+CREATE AGGREGATE pgzx_win_old(integer) (SFUNC=pgzx_win_old_step,STYPE=bigint,FINALFUNC=pgzx_win_old_final);
+CREATE FUNCTION pgzx_win_error_plain(integer,integer) RETURNS integer AS '$libdir/pgzx_unit' LANGUAGE C STRICT;
+CREATE FUNCTION pgzx_win_error_result(integer) RETURNS integer AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_win_error_enter(integer,integer) RETURNS integer AS '$libdir/pgzx_unit' LANGUAGE C STRICT;
+CREATE FUNCTION pgzx_win_error_leave(integer,integer) RETURNS integer AS '$libdir/pgzx_unit' LANGUAGE C STRICT;
+CREATE FUNCTION pgzx_win_error_final(integer) RETURNS integer AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_win_fault(integer,integer) RETURNS void AS '$libdir/pgzx_unit' LANGUAGE C VOLATILE;
+CREATE FUNCTION pgzx_win_cleaned() RETURNS boolean AS '$libdir/pgzx_unit' LANGUAGE C VOLATILE;
+CREATE AGGREGATE pgzx_win_error(integer) (SFUNC=pgzx_win_error_plain,STYPE=integer,FINALFUNC=pgzx_win_error_result,MSFUNC=pgzx_win_error_enter,MINVFUNC=pgzx_win_error_leave,MSTYPE=integer,MFINALFUNC=pgzx_win_error_final,INITCOND='0',MINITCOND='0');
+CREATE AGGREGATE pgzx_win_wrong_final(integer) (SFUNC=pgzx_win_add,STYPE=integer,FINALFUNC=pgzx_win_error_final,INITCOND='0');
+DO $$
+DECLARE q text;
+BEGIN
+  FOREACH q IN ARRAY ARRAY['SELECT pgzx_win_add(0,1)','SELECT pgzx_win_final(NULL)','SELECT pgzx_win_enter(0,1)',
+      'SELECT pgzx_win_leave(3,1)','SELECT pgzx_win_wide_final(NULL)','SELECT pgzx_win_combine(0,1)',
+      'SELECT pgzx_win_wrong_enter(1)','SELECT pgzx_win_wrong_leave(1)','SELECT pgzx_win_wrong_final(1)',
+      'SELECT pgzx_win_combine_probe(i) OVER () FROM generate_series(1,3) i',
+      'SELECT pgzx_win_old(i) OVER () FROM generate_series(1,3) i'] LOOP
+    BEGIN EXECUTE q; RAISE EXCEPTION 'wrong native context accepted: %',q;
+    EXCEPTION WHEN SQLSTATE '0A000' THEN IF SQLERRM IS DISTINCT FROM 'SQL conversion failed: SqlAggregateContext' THEN RAISE; END IF; END;
+  END LOOP;
+  FOREACH q IN ARRAY ARRAY[
+    'SELECT pgzx_win_bad_inverse(i) OVER (ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM generate_series(1,8) i',
+    'SELECT pgzx_win_bad_result(i) OVER (ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM generate_series(1,8) i',
+    'SELECT pgzx_win_bad_step(i::text) OVER (ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM generate_series(1,8) i'
+  ] LOOP
+    BEGIN EXECUTE q; RAISE EXCEPTION 'wrong native OID accepted: %',q;
+    EXCEPTION WHEN SQLSTATE '42804' THEN IF SQLERRM IS DISTINCT FROM 'SQL conversion failed: SqlTypeMismatch' THEN RAISE; END IF; END;
+  END LOOP;
+END $$;
+DO $$
+DECLARE role integer; mode integer; kind integer; expected text; message text;
+BEGIN
+  FOR role IN 1..3 LOOP
+    FOR mode IN 0..5 LOOP
+      -- The inverse catches the error as restart or replaces it with a Zig error.
+      IF mode >= 4 AND role <> 2 THEN CONTINUE; END IF;
+      kind := CASE WHEN mode >= 4 THEN 1 ELSE mode END;
+      expected := (ARRAY['XX000','22P02','22012','22004'])[kind+1];
+      message := (ARRAY['Unexpected error: MovingCallbackFailed','invalid input syntax for type numeric: "invalid moving numeric"',
+        'division by zero','SQL conversion failed: UnexpectedNullValue'])[kind+1];
+      PERFORM pgzx_win_fault(role,mode);
+      BEGIN
+        PERFORM pgzx_win_error(i) OVER (ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM generate_series(1,8) i;
+        RAISE EXCEPTION 'moving callback error swallowed: role %, mode %',role,mode;
+      EXCEPTION WHEN OTHERS THEN IF SQLSTATE IS DISTINCT FROM expected OR SQLERRM IS DISTINCT FROM message THEN RAISE; END IF; END;
+      IF pgzx_win_cleaned() IS NOT TRUE THEN RAISE EXCEPTION 'moving error skipped Zig cleanup'; END IF;
+      PERFORM pgzx_win_fault(0,0);
+      IF EXISTS (SELECT FROM (SELECT i,pgzx_win_error(i) OVER (ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) got FROM generate_series(1,8) i) w
+          WHERE got IS DISTINCT FROM (SELECT sum(x) FROM generate_series(greatest(1,w.i-2),w.i) x)) THEN RAISE EXCEPTION 'moving error recovery failed'; END IF;
+    END LOOP;
+  END LOOP;
+END $$;
+-- Managed moving state: NULL is a restart only from inverse, never an error fallback.
+CREATE FUNCTION pgzx_buf_step(bigint,integer) RETURNS bigint AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_buf_result(bigint) RETURNS bigint AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_buf_enter(internal,integer) RETURNS internal AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_buf_leave(internal,integer) RETURNS internal AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_buf_final(internal) RETURNS bigint AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_buf_null(integer) RETURNS void AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE AGGREGATE pgzx_buf(integer) (SFUNC=pgzx_buf_step,STYPE=bigint,FINALFUNC=pgzx_buf_result,MSFUNC=pgzx_buf_enter,MINVFUNC=pgzx_buf_leave,MSTYPE=internal,MFINALFUNC=pgzx_buf_final);
+CREATE FUNCTION pgzx_mm_step(internal,integer) RETURNS internal AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_mm_final(internal) RETURNS bigint AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_mm_enter(internal,integer) RETURNS internal AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_mm_leave(internal,integer) RETURNS internal AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_mm_total(internal) RETURNS bigint AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE AGGREGATE pgzx_mm(integer) (SFUNC=pgzx_mm_step,STYPE=internal,FINALFUNC=pgzx_mm_final,MSFUNC=pgzx_mm_enter,MINVFUNC=pgzx_mm_leave,MSTYPE=internal,MFINALFUNC=pgzx_mm_total);
+CREATE AGGREGATE pgzx_buf_foreign(integer) (SFUNC=pgzx_mm_step,STYPE=internal,FINALFUNC=pgzx_mm_final,MSFUNC=pgzx_mm_enter,MINVFUNC=pgzx_buf_leave,MSTYPE=internal,MFINALFUNC=pgzx_mm_total);
+CREATE FUNCTION pgzx_buf_bad_final(internal) RETURNS text AS '$libdir/pgzx_unit','pgzx_buf_final' LANGUAGE C;
+CREATE FUNCTION pgzx_buf_bad_plain_final(bigint) RETURNS text AS '$libdir/pgzx_unit','pgzx_buf_result' LANGUAGE C;
+CREATE AGGREGATE pgzx_buf_bad_result(integer) (SFUNC=pgzx_buf_step,STYPE=bigint,FINALFUNC=pgzx_buf_bad_plain_final,MSFUNC=pgzx_buf_enter,MINVFUNC=pgzx_buf_leave,MSTYPE=internal,MFINALFUNC=pgzx_buf_bad_final);
+CREATE FUNCTION pgzx_buf_bad_enter(bigint,integer) RETURNS bigint AS '$libdir/pgzx_unit','pgzx_buf_enter' LANGUAGE C;
+CREATE AGGREGATE pgzx_buf_bad_state(integer) (SFUNC=pgzx_buf_step,STYPE=bigint,MSFUNC=pgzx_buf_bad_enter,MINVFUNC=pgzx_win_wide_leave,MSTYPE=bigint);
+CREATE FUNCTION pgzx_buf_strict_final(internal) RETURNS bigint AS '$libdir/pgzx_unit','pgzx_buf_final' LANGUAGE C STRICT;
+CREATE AGGREGATE pgzx_buf_bad_strict(integer) (SFUNC=pgzx_buf_step,STYPE=bigint,MSFUNC=pgzx_buf_enter,MINVFUNC=pgzx_buf_leave,MSTYPE=internal,MFINALFUNC=pgzx_buf_strict_final);
+CREATE FUNCTION pgzx_buf_direct_final(bigint) RETURNS bigint AS '$libdir/pgzx_unit','pgzx_buf_final' LANGUAGE C;
+CREATE AGGREGATE pgzx_buf_wrong_step(integer) (SFUNC=pgzx_buf_enter,STYPE=internal,FINALFUNC=pgzx_buf_final);
+CREATE AGGREGATE pgzx_buf_wrong_leave(integer) (SFUNC=pgzx_buf_leave,STYPE=internal,FINALFUNC=pgzx_buf_final);
+DO $$
+DECLARE role integer; mode integer; kind integer; expected text; message text; q text;
+BEGIN
+  FOR role IN 1..2 LOOP
+    PERFORM pgzx_buf_null(role);
+    BEGIN
+      PERFORM pgzx_buf(i) OVER (ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM generate_series(1,8) i;
+      RAISE EXCEPTION 'managed moving NULL accepted: %',role;
+    EXCEPTION WHEN SQLSTATE '22004' THEN IF SQLERRM IS DISTINCT FROM 'SQL conversion failed: UnexpectedNullValue' THEN RAISE; END IF; END;
+    PERFORM pgzx_buf_null(0);
+  END LOOP;
+  FOREACH q IN ARRAY ARRAY[
+    'SELECT pgzx_buf_direct_final(NULL)', 'SELECT pgzx_buf_wrong_step(1)', 'SELECT pgzx_buf_wrong_leave(1)'
+  ] LOOP
+    BEGIN EXECUTE q; RAISE EXCEPTION 'managed moving wrong context accepted: %',q;
+    EXCEPTION WHEN SQLSTATE '0A000' THEN IF SQLERRM IS DISTINCT FROM 'SQL conversion failed: SqlAggregateContext' THEN RAISE; END IF; END;
+  END LOOP;
+  FOREACH q IN ARRAY ARRAY[
+    'SELECT pgzx_buf_foreign(i) OVER (ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM generate_series(1,8) i',
+    'SELECT pgzx_buf_bad_result(i) OVER (ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM generate_series(1,8) i',
+    'SELECT pgzx_buf_bad_state(i) OVER (ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM generate_series(1,8) i',
+    'SELECT pgzx_buf_bad_strict(i) OVER (ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM generate_series(1,8) i'
+  ] LOOP
+    BEGIN EXECUTE q; RAISE EXCEPTION 'managed moving incompatible state or ABI accepted: %',q;
+    EXCEPTION WHEN SQLSTATE '42804' THEN IF SQLERRM IS DISTINCT FROM 'SQL conversion failed: SqlTypeMismatch' THEN RAISE; END IF; END;
+  END LOOP;
+  FOR role IN 1..3 LOOP
+    FOREACH mode IN ARRAY ARRAY[0,1,2,4,5] LOOP
+      -- The managed inverse and final catch the error as restart/NULL or replace it.
+      IF mode >= 4 AND role = 1 THEN CONTINUE; END IF;
+      kind := CASE WHEN mode >= 4 THEN 1 ELSE mode END;
+      expected := (ARRAY['XX000','22P02','22012'])[kind+1];
+      message := (ARRAY['Unexpected error: MovingCallbackFailed','invalid input syntax for type numeric: "invalid moving numeric"','division by zero'])[kind+1];
+      PERFORM pgzx_win_fault(role,mode);
+      BEGIN
+        PERFORM pgzx_buf(i) OVER (ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM generate_series(1,8) i;
+        RAISE EXCEPTION 'managed moving error became restart: role %, mode %',role,mode;
+      EXCEPTION WHEN OTHERS THEN IF SQLSTATE IS DISTINCT FROM expected OR SQLERRM IS DISTINCT FROM message THEN RAISE; END IF; END;
+      IF pgzx_win_cleaned() IS NOT TRUE THEN RAISE EXCEPTION 'managed moving skipped Zig cleanup'; END IF;
+      PERFORM pgzx_win_fault(0,0);
+      IF EXISTS (SELECT FROM (SELECT i,pgzx_buf(i) OVER w got,pgzx_mm(i) OVER w other,sum(i) OVER w expected FROM generate_series(1,8) i
+          WINDOW w AS (ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)) v WHERE got IS DISTINCT FROM v.expected OR other IS DISTINCT FROM v.expected)
+        THEN RAISE EXCEPTION 'managed moving recovery or state separation failed'; END IF;
+    END LOOP;
+  END LOOP;
+END $$;
+ROLLBACK;
+-- Event callbacks are database-wide: only the verified disposable backend may bind them.
+\if :pgzx_disposable
+BEGIN;
+SET LOCAL client_min_messages = warning;
+CREATE FUNCTION pgzx_event_disposable() RETURNS void AS '$libdir/pgzx_unit' LANGUAGE C;
+DO $$ BEGIN PERFORM pgzx_event_disposable(); END $$;
+CREATE FUNCTION pgzx_event_reset() RETURNS void AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_event_count(integer) RETURNS integer AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_event_failure(integer) RETURNS void AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_event_cleaned() RETURNS boolean AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_event_continued() RETURNS boolean AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_event_start() RETURNS event_trigger AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_event_observe() RETURNS event_trigger AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_event_fail() RETURNS event_trigger AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_event_phase() RETURNS event_trigger AS '$libdir/pgzx_unit' LANGUAGE C;
+CREATE FUNCTION pgzx_event_wrong_result() RETURNS trigger AS '$libdir/pgzx_unit','pgzx_event_noop' LANGUAGE C;
+CREATE FUNCTION pgzx_event_wrong_arg(integer) RETURNS event_trigger AS '$libdir/pgzx_unit','pgzx_event_noop' LANGUAGE C;
+CREATE FUNCTION pgzx_event_wrong_set() RETURNS SETOF event_trigger AS '$libdir/pgzx_unit','pgzx_event_noop' LANGUAGE C;
+DO $$ BEGIN PERFORM pgzx_event_reset(); END $$;
+CREATE TABLE pgzx_event_inactive(v integer);
+DO $$ BEGIN
+  IF pgzx_event_count(0) <> 0 OR pgzx_event_count(1) <> 0 THEN RAISE EXCEPTION 'function declaration activated a binding'; END IF;
+END $$;
+CREATE EVENT TRIGGER pgzx_event_start_a ON ddl_command_start WHEN TAG IN ('CREATE TABLE') EXECUTE FUNCTION pgzx_event_start();
+CREATE EVENT TRIGGER pgzx_event_start_b ON ddl_command_start WHEN TAG IN ('CREATE TABLE') EXECUTE FUNCTION pgzx_event_start();
+CREATE EVENT TRIGGER pgzx_event_end ON ddl_command_end EXECUTE FUNCTION pgzx_event_observe();
+CREATE TABLE pgzx_event_outer(v integer);
+CREATE VIEW pgzx_event_nonmatching AS SELECT 1 AS v;
+DO $$ BEGIN
+  IF pgzx_event_count(0) <> 4 OR pgzx_event_count(1) <> 3 OR pgzx_event_count(4) <> 1
+    OR to_regclass('pgzx_event_inner') IS NULL
+  THEN RAISE EXCEPTION 'matching/nonmatching filters, multiple bindings or nested commands failed: %,%,%',pgzx_event_count(0),pgzx_event_count(1),pgzx_event_count(4); END IF;
+END $$;
+GRANT SELECT ON pgzx_event_outer TO PUBLIC;
+CREATE SCHEMA pgzx_event_multi CREATE TABLE one(v integer) CREATE TABLE two(v integer);
+DO $$ BEGIN
+  IF pgzx_event_count(2) <> 1 OR pgzx_event_count(3) <> 2 THEN RAISE EXCEPTION 'nullable GRANT address or multi-object commands failed'; END IF;
+END $$;
+CREATE TABLE pgzx_event_drop_a(v integer);
+CREATE TABLE pgzx_event_drop_b(v integer);
+CREATE VIEW pgzx_event_view AS SELECT v FROM pgzx_event_drop_a;
+CREATE TEMP TABLE pgzx_event_temp(v integer);
+CREATE EVENT TRIGGER pgzx_event_drop ON sql_drop EXECUTE FUNCTION pgzx_event_observe();
+DROP TABLE pgzx_event_drop_a,pgzx_event_drop_b CASCADE;
+DROP TABLE pgzx_event_temp;
+DO $$ BEGIN
+  IF pgzx_event_count(5) <> 2 OR pgzx_event_count(6) <> 1 OR pgzx_event_count(7) <> 1 OR pgzx_event_count(8) <> 2
+  THEN RAISE EXCEPTION 'DROP CASCADE, temporary or address metadata failed: %,%,%,%',pgzx_event_count(5),pgzx_event_count(6),pgzx_event_count(7),pgzx_event_count(8); END IF;
+END $$;
+CREATE TABLE pgzx_event_rewrite(v integer);
+INSERT INTO pgzx_event_rewrite VALUES(7),(11);
+CREATE EVENT TRIGGER pgzx_event_rewrite ON table_rewrite EXECUTE FUNCTION pgzx_event_observe();
+ALTER TABLE pgzx_event_rewrite ALTER COLUMN v SET STATISTICS 100;
+DO $$ BEGIN IF pgzx_event_count(9) <> 0 THEN RAISE EXCEPTION 'no-rewrite control rewrote the table'; END IF; END $$;
+ALTER TABLE pgzx_event_rewrite ALTER COLUMN v TYPE bigint USING v::bigint;
+DO $$ BEGIN
+  IF pgzx_event_count(9) <> 1 OR (SELECT array_agg(v ORDER BY v) FROM pgzx_event_rewrite) IS DISTINCT FROM ARRAY[7,11]::bigint[]
+  THEN RAISE EXCEPTION 'real rewrite receipt or converted data failed'; END IF;
+END $$;
+-- Signature and wrong-context errors are distinct, before callback entry.
+DO $$
+DECLARE q text;
+BEGIN
+  BEGIN PERFORM pgzx_event_start(); RAISE EXCEPTION 'ordinary event function call accepted';
+  EXCEPTION WHEN SQLSTATE '0A000' THEN IF SQLERRM IS DISTINCT FROM 'SQL conversion failed: SqlEventTriggerContext' THEN RAISE; END IF; END;
+  FOREACH q IN ARRAY ARRAY['SELECT pgzx_event_wrong_result()','SELECT pgzx_event_wrong_arg(1)','SELECT pgzx_event_wrong_set()'] LOOP
+    BEGIN EXECUTE q; RAISE EXCEPTION 'wrong event signature accepted';
+    EXCEPTION WHEN SQLSTATE '42804' THEN IF SQLERRM IS DISTINCT FROM 'SQL conversion failed: SqlTypeMismatch' THEN RAISE; END IF; END;
+  END LOOP;
+END $$;
+CREATE EVENT TRIGGER pgzx_event_phase ON ddl_command_start WHEN TAG IN ('CREATE TABLE') EXECUTE FUNCTION pgzx_event_phase();
+DO $$
+DECLARE mode integer;
+BEGIN
+  FOR mode IN 0..2 LOOP
+    PERFORM pgzx_event_failure(mode);
+    BEGIN CREATE TABLE pgzx_event_bad_phase(v integer); RAISE EXCEPTION 'wrong metadata phase accepted';
+    EXCEPTION WHEN SQLSTATE '39P03' THEN IF SQLERRM IS DISTINCT FROM 'SQL conversion failed: SqlEventTriggerPhase' THEN RAISE; END IF; END;
+    IF pgzx_event_cleaned() IS NOT TRUE OR to_regclass('pgzx_event_bad_phase') IS NOT NULL
+      THEN RAISE EXCEPTION 'phase failure skipped cleanup or rollback'; END IF;
+  END LOOP;
+END $$;
+DROP EVENT TRIGGER pgzx_event_phase;
+CREATE EVENT TRIGGER pgzx_event_fault ON ddl_command_end WHEN TAG IN ('CREATE TABLE') EXECUTE FUNCTION pgzx_event_fail();
+DO $$
+DECLARE mode integer; expected text; message text;
+BEGIN
+  FOR mode IN 0..4 LOOP
+    PERFORM pgzx_event_failure(mode);
+    expected := CASE WHEN mode=0 THEN 'XX000' ELSE '22012' END;
+    message := CASE WHEN mode=0 THEN 'Unexpected error: EventCallbackFailed' ELSE 'division by zero' END;
+    BEGIN
+      CREATE TABLE pgzx_event_failed(v integer);
+      RAISE EXCEPTION 'callback/pending SPI error succeeded';
+    EXCEPTION WHEN OTHERS THEN IF SQLSTATE IS DISTINCT FROM expected OR SQLERRM IS DISTINCT FROM message THEN RAISE; END IF; END;
+    IF pgzx_event_cleaned() IS NOT TRUE OR pgzx_event_continued() IS NOT FALSE OR to_regclass('pgzx_event_failed') IS NOT NULL
+      THEN RAISE EXCEPTION 'event callback cleanup, generation guard or DDL rollback failed in mode %',mode; END IF;
+    IF (SELECT 21+21) <> 42 THEN RAISE EXCEPTION 'backend did not recover'; END IF;
+  END LOOP;
+END $$;
+DROP EVENT TRIGGER pgzx_event_fault;
+CREATE TABLE pgzx_event_recovered(v integer);
+DO $$ BEGIN IF to_regclass('pgzx_event_recovered') IS NULL THEN RAISE EXCEPTION 'DDL did not recover after event errors'; END IF; END $$;
+ROLLBACK;
+DO $$ BEGIN
+  IF EXISTS (SELECT FROM pg_event_trigger WHERE evtname LIKE 'pgzx_event_%') OR to_regclass('pgzx_event_outer') IS NOT NULL
+    THEN RAISE EXCEPTION 'event declarations escaped rollback'; END IF;
+END $$;
+\endif
+-- Transition tables are callback-local; all fixtures are temporary and rollback-only.
+BEGIN;
+SET LOCAL client_min_messages = warning;
+CREATE TEMP TABLE tt_data(id int PRIMARY KEY, n int);
+CREATE TEMP TABLE tt_log(op text, old_sum bigint, new_sum bigint);
+CREATE FUNCTION pg_temp.tt_update() RETURNS trigger AS '$libdir/pgzx_unit','pgzx_tt_update' LANGUAGE C;
+CREATE FUNCTION pg_temp.tt_insert() RETURNS trigger AS '$libdir/pgzx_unit','pgzx_tt_insert' LANGUAGE C;
+CREATE FUNCTION pg_temp.tt_delete() RETURNS trigger AS '$libdir/pgzx_unit','pgzx_tt_delete' LANGUAGE C;
+CREATE FUNCTION pg_temp.tt_nested() RETURNS trigger AS '$libdir/pgzx_unit','pgzx_tt_nested' LANGUAGE C;
+CREATE FUNCTION pg_temp.tt_fault() RETURNS trigger AS '$libdir/pgzx_unit','pgzx_tt_fault' LANGUAGE C;
+CREATE FUNCTION pg_temp.tt_failure(integer) RETURNS void AS '$libdir/pgzx_unit','pgzx_tt_failure' LANGUAGE C;
+CREATE FUNCTION pg_temp.tt_cleaned() RETURNS boolean AS '$libdir/pgzx_unit','pgzx_tt_cleaned' LANGUAGE C;
+CREATE FUNCTION pg_temp.tt_resumed() RETURNS boolean AS '$libdir/pgzx_unit','pgzx_tt_resumed' LANGUAGE C;
+CREATE TRIGGER u AFTER UPDATE ON tt_data REFERENCING OLD TABLE AS prev NEW TABLE AS curr FOR EACH STATEMENT EXECUTE FUNCTION pg_temp.tt_update();
+INSERT INTO tt_data VALUES (1,10),(2,20);
+UPDATE tt_data SET n=n+1;
+DO $$ BEGIN
+ IF (SELECT count(*)=1 AND bool_and((old_sum,new_sum) IS NOT DISTINCT FROM (30::bigint,32::bigint)) FROM tt_log) IS DISTINCT FROM true THEN RAISE EXCEPTION 'transition update receipt'; END IF;
+END $$;
+CREATE TRIGGER i AFTER INSERT ON tt_data REFERENCING NEW TABLE AS curr FOR EACH STATEMENT EXECUTE FUNCTION pg_temp.tt_insert();
+CREATE TRIGGER d AFTER DELETE ON tt_data REFERENCING OLD TABLE AS prev FOR EACH STATEMENT EXECUTE FUNCTION pg_temp.tt_delete();
+TRUNCATE tt_log;
+INSERT INTO tt_data VALUES(3,30),(4,NULL);
+DELETE FROM tt_data WHERE id>=3;
+UPDATE tt_data SET n=42 WHERE false;
+DO $$ BEGIN
+  IF EXISTS ((SELECT * FROM tt_log EXCEPT ALL VALUES ('INSERT',NULL::bigint,30::bigint),('DELETE',30::bigint,NULL::bigint),('UPDATE',NULL::bigint,NULL::bigint))
+    UNION ALL (VALUES ('INSERT',NULL::bigint,30::bigint),('DELETE',30::bigint,NULL::bigint),('UPDATE',NULL::bigint,NULL::bigint) EXCEPT ALL SELECT * FROM tt_log))
+    OR (SELECT array_agg(n ORDER BY id) FROM tt_data) IS DISTINCT FROM ARRAY[11,21]
+    THEN RAISE EXCEPTION 'insert/delete/empty transition receipts'; END IF;
+END $$;
+TRUNCATE tt_log;
+INSERT INTO tt_data VALUES(2,25),(3,30) ON CONFLICT(id) DO UPDATE SET n=EXCLUDED.n;
+DO $$ BEGIN
+  IF EXISTS ((SELECT * FROM tt_log EXCEPT ALL VALUES ('INSERT',NULL::bigint,30::bigint),('UPDATE',21::bigint,25::bigint))
+    UNION ALL (VALUES ('INSERT',NULL::bigint,30::bigint),('UPDATE',21::bigint,25::bigint) EXCEPT ALL SELECT * FROM tt_log))
+    OR (SELECT array_agg(n ORDER BY id) FROM tt_data) IS DISTINCT FROM ARRAY[11,25,30]
+    THEN RAISE EXCEPTION 'ON CONFLICT per-action transition receipts'; END IF;
+END $$;
+TRUNCATE tt_log;
+MERGE INTO tt_data USING (VALUES (1,15),(2,0),(4,40)) AS v(id,n) ON tt_data.id=v.id
+  WHEN MATCHED AND v.n=0 THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n=v.n
+  WHEN NOT MATCHED THEN INSERT VALUES(v.id,v.n);
+DO $$ BEGIN
+  IF EXISTS ((SELECT * FROM tt_log EXCEPT ALL VALUES ('INSERT',NULL::bigint,40::bigint),('UPDATE',11::bigint,15::bigint),('DELETE',25::bigint,NULL::bigint))
+    UNION ALL (VALUES ('INSERT',NULL::bigint,40::bigint),('UPDATE',11::bigint,15::bigint),('DELETE',25::bigint,NULL::bigint) EXCEPT ALL SELECT * FROM tt_log))
+    OR (SELECT array_agg(n ORDER BY id) FROM tt_data) IS DISTINCT FROM ARRAY[15,30,40]
+    THEN RAISE EXCEPTION 'MERGE per-action transition receipts'; END IF;
+END $$;
+CREATE TEMP TABLE tt_outer(id int PRIMARY KEY,n int);
+CREATE TEMP TABLE tt_inner(id int PRIMARY KEY,n int);
+INSERT INTO tt_outer VALUES(1,10),(2,20);
+INSERT INTO tt_inner VALUES(1,100),(2,200);
+CREATE TRIGGER u AFTER UPDATE ON tt_outer REFERENCING OLD TABLE AS prev NEW TABLE AS curr FOR EACH STATEMENT EXECUTE FUNCTION pg_temp.tt_nested();
+CREATE TRIGGER u AFTER UPDATE ON tt_inner REFERENCING OLD TABLE AS prev NEW TABLE AS curr FOR EACH STATEMENT EXECUTE FUNCTION pg_temp.tt_update();
+TRUNCATE tt_log;
+UPDATE tt_outer SET n=n+1;
+DO $$ BEGIN
+  IF EXISTS ((SELECT * FROM tt_log EXCEPT ALL VALUES ('OUTER',30::bigint,32::bigint),('UPDATE',300::bigint,2300::bigint))
+    UNION ALL (VALUES ('OUTER',30::bigint,32::bigint),('UPDATE',300::bigint,2300::bigint) EXCEPT ALL SELECT * FROM tt_log))
+    OR (SELECT array_agg(n ORDER BY id) FROM tt_outer) IS DISTINCT FROM ARRAY[11,21]
+    OR (SELECT array_agg(n ORDER BY id) FROM tt_inner) IS DISTINCT FROM ARRAY[1100,1200]
+    THEN RAISE EXCEPTION 'nested transition aliases or outer frame changed'; END IF;
+END $$;
+CREATE TEMP TABLE tt_partition(id int,n int) PARTITION BY RANGE(n);
+CREATE TEMP TABLE tt_low PARTITION OF tt_partition FOR VALUES FROM (0) TO (100);
+CREATE TEMP TABLE tt_high PARTITION OF tt_partition FOR VALUES FROM (100) TO (200);
+INSERT INTO tt_partition VALUES(1,10),(2,20);
+CREATE TRIGGER u AFTER UPDATE ON tt_partition REFERENCING OLD TABLE AS prev NEW TABLE AS curr FOR EACH STATEMENT EXECUTE FUNCTION pg_temp.tt_update();
+TRUNCATE tt_log;
+UPDATE tt_partition SET n=n+100;
+DO $$ BEGIN
+  IF (SELECT count(*)=1 AND bool_and(op='UPDATE' AND (old_sum,new_sum) IS NOT DISTINCT FROM (30::bigint,230::bigint)) FROM tt_log) IS DISTINCT FROM true
+    OR EXISTS (SELECT FROM tt_low) OR (SELECT array_agg(n ORDER BY id) FROM tt_high) IS DISTINCT FROM ARRAY[110,120]
+    THEN RAISE EXCEPTION 'partition movement parent UPDATE transition receipt'; END IF;
+END $$;
+CREATE TEMP TABLE tt_fault(id int,n int);
+CREATE TEMP TABLE tt_recovery(mode int);
+CREATE TRIGGER i AFTER INSERT ON tt_fault REFERENCING NEW TABLE AS curr FOR EACH STATEMENT EXECUTE FUNCTION pg_temp.tt_fault();
+DO $$
+DECLARE mode integer; expected text;
+BEGIN
+  FOR mode IN 0..7 LOOP
+    PERFORM pg_temp.tt_failure(mode);
+    expected := CASE WHEN mode=0 THEN '39P01' WHEN mode IN (1,2) THEN '42804' WHEN mode=3 THEN '22004' ELSE '22012' END;
+    BEGIN
+      IF mode=1 THEN INSERT INTO tt_fault SELECT 1,1 WHERE false;
+      ELSE INSERT INTO tt_fault VALUES(1,NULL); END IF;
+      RAISE EXCEPTION 'transition callback error absent in mode %',mode;
+    EXCEPTION WHEN OTHERS THEN
+      IF SQLSTATE IS DISTINCT FROM expected OR (mode>=4 AND SQLERRM IS DISTINCT FROM 'division by zero') THEN RAISE; END IF;
+    END;
+    IF pg_temp.tt_cleaned() IS DISTINCT FROM true OR pg_temp.tt_resumed() IS DISTINCT FROM false OR EXISTS (SELECT FROM tt_fault)
+      THEN RAISE EXCEPTION 'transition cleanup, generation guard or rollback failed in mode %',mode; END IF;
+    INSERT INTO tt_recovery VALUES(mode);
+  END LOOP;
+END $$;
+DROP TRIGGER i ON tt_fault;
+CREATE TRIGGER i AFTER INSERT ON tt_fault REFERENCING NEW TABLE AS curr FOR EACH STATEMENT EXECUTE FUNCTION pg_temp.tt_insert();
+TRUNCATE tt_log;
+INSERT INTO tt_fault VALUES(1,42);
+DO $$ BEGIN
+  IF (SELECT count(*) FROM tt_recovery) IS DISTINCT FROM 8::bigint
+    OR (SELECT count(*)=1 AND bool_and(op='INSERT' AND old_sum IS NULL AND new_sum=42) FROM tt_log) IS DISTINCT FROM true
+    OR (SELECT n FROM tt_fault) IS DISTINCT FROM 42
+    THEN RAISE EXCEPTION 'transition callback did not recover'; END IF;
+END $$;
+ROLLBACK;
+DO $$ BEGIN
+  IF to_regclass('pg_temp.tt_data') IS NOT NULL OR to_regclass('pg_temp.tt_log') IS NOT NULL OR to_regclass('pg_temp.tt_partition') IS NOT NULL
+    OR to_regprocedure('pg_temp.tt_update()') IS NOT NULL THEN RAISE EXCEPTION 'transition fixtures escaped rollback'; END IF;
+END $$;
+
+-- Saved native statements outlive both their SPI frame and real transactions.
+BEGIN;
+CREATE TEMP TABLE saved_context AS SELECT pg_backend_pid() AS backend,current_setting('search_path') AS path;
+CREATE TEMP TABLE saved_source(v integer);
+INSERT INTO saved_source VALUES(41);
+CREATE TEMP TABLE saved_result(v integer);
+INSERT INTO saved_result VALUES(42);
+CREATE TEMP TABLE pg_settings(name text,setting text);
+INSERT INTO pg_temp.pg_settings VALUES('block_size','17');
+CREATE TEMP SEQUENCE saved_attempts;
+CREATE FUNCTION pg_temp.saved_fault(n integer) RETURNS integer LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM nextval('pg_temp.saved_attempts');
+  RETURN 42 / n;
+END $$;
+CREATE FUNCTION pg_temp.saved_make() RETURNS void AS '$libdir/pgzx_unit','pgzx_saved_make' LANGUAGE C;
+CREATE FUNCTION pg_temp.saved_read(integer) RETURNS integer AS '$libdir/pgzx_unit','pgzx_saved_read' LANGUAGE C;
+CREATE FUNCTION pg_temp.saved_result() RETURNS integer AS '$libdir/pgzx_unit','pgzx_saved_result' LANGUAGE C;
+CREATE FUNCTION pg_temp.saved_search() RETURNS integer AS '$libdir/pgzx_unit','pgzx_saved_search' LANGUAGE C;
+CREATE FUNCTION pg_temp.saved_fail(integer) RETURNS integer AS '$libdir/pgzx_unit','pgzx_saved_fail' LANGUAGE C;
+CREATE FUNCTION pg_temp.saved_cleaned() RETURNS boolean AS '$libdir/pgzx_unit','pgzx_saved_cleaned' LANGUAGE C;
+CREATE FUNCTION pg_temp.saved_close() RETURNS void AS '$libdir/pgzx_unit','pgzx_saved_close' LANGUAGE C;
+SET LOCAL search_path TO pg_catalog,pg_temp;
+DO $$ BEGIN
+  PERFORM pg_temp.saved_make();
+  IF pg_temp.saved_read(1) IS DISTINCT FROM 42 OR pg_temp.saved_result() IS DISTINCT FROM 42
+    OR pg_temp.saved_search() IS DISTINCT FROM current_setting('block_size')::integer
+    THEN RAISE EXCEPTION 'saved initial execution'; END IF;
+EXCEPTION WHEN OTHERS THEN
+  PERFORM pg_temp.saved_close();
+  RAISE;
+END $$;
+COMMIT;
+BEGIN;
+UPDATE pg_temp.saved_source SET v=99;
+DO $$ BEGIN
+  IF pg_temp.saved_read(1) IS DISTINCT FROM 100
+    OR NOT EXISTS (SELECT FROM pg_temp.saved_context WHERE backend=pg_backend_pid() AND path=current_setting('search_path'))
+    THEN RAISE EXCEPTION 'saved new transaction or backend/search_path changed'; END IF;
+END $$;
+ROLLBACK;
+DO $$ BEGIN
+  IF pg_temp.saved_read(1) IS DISTINCT FROM 42 THEN RAISE EXCEPTION 'saved rollback'; END IF;
+END $$;
+BEGIN;
+ALTER TABLE pg_temp.saved_source ADD COLUMN unused text;
+DO $$ BEGIN
+  IF pg_temp.saved_read(2) IS DISTINCT FROM 43 THEN RAISE EXCEPTION 'saved compatible ALTER'; END IF;
+END $$;
+DROP TABLE pg_temp.saved_source;
+DO $$
+DECLARE attempt integer;
+BEGIN
+  FOR attempt IN 1..3 LOOP
+    BEGIN PERFORM pg_temp.saved_read(1); RAISE EXCEPTION 'saved missing table accepted';
+    EXCEPTION WHEN undefined_table THEN
+      IF SQLERRM IS DISTINCT FROM 'relation "pg_temp.saved_source" does not exist' THEN RAISE; END IF;
+    END;
+    IF pg_temp.saved_cleaned() IS DISTINCT FROM true THEN RAISE EXCEPTION 'saved lookup skipped cleanup'; END IF;
+  END LOOP;
+END $$;
+CREATE TEMP TABLE saved_source(v integer);
+INSERT INTO pg_temp.saved_source VALUES(51);
+DO $$ BEGIN
+  IF pg_temp.saved_read(1) IS DISTINCT FROM 52 THEN RAISE EXCEPTION 'saved DROP/CREATE revalidation'; END IF;
+END $$;
+ALTER TABLE pg_temp.saved_result ALTER COLUMN v TYPE bigint;
+DO $$
+DECLARE attempt integer;
+BEGIN
+  FOR attempt IN 1..3 LOOP
+    BEGIN PERFORM pg_temp.saved_result(); RAISE EXCEPTION 'saved incompatible result accepted';
+    EXCEPTION WHEN datatype_mismatch THEN NULL;
+    END;
+    IF pg_temp.saved_cleaned() IS DISTINCT FROM true THEN RAISE EXCEPTION 'saved result skipped cleanup'; END IF;
+  END LOOP;
+END $$;
+ALTER TABLE pg_temp.saved_result ALTER COLUMN v TYPE integer;
+DO $$ BEGIN
+  IF pg_temp.saved_result() IS DISTINCT FROM 42 THEN RAISE EXCEPTION 'saved result recovery'; END IF;
+END $$;
+SET LOCAL search_path TO pg_catalog,pg_temp;
+DO $$ BEGIN
+  IF pg_temp.saved_search() IS DISTINCT FROM current_setting('block_size')::integer THEN RAISE EXCEPTION 'saved catalog search_path'; END IF;
+END $$;
+SET LOCAL search_path TO pg_temp,pg_catalog;
+DO $$ BEGIN
+  IF pg_temp.saved_search() IS DISTINCT FROM 17 THEN RAISE EXCEPTION 'saved shadow search_path'; END IF;
+END $$;
+SET LOCAL search_path TO pg_catalog,pg_temp;
+DO $$ BEGIN
+  IF pg_temp.saved_search() IS DISTINCT FROM current_setting('block_size')::integer THEN RAISE EXCEPTION 'saved restored search_path'; END IF;
+END $$;
+DO $$
+DECLARE attempt integer; portals bigint;
+BEGIN
+  SELECT count(*) INTO portals FROM pg_catalog.pg_cursors;
+  FOR attempt IN 1..3 LOOP
+    BEGIN PERFORM pg_temp.saved_fail(0); RAISE EXCEPTION 'saved division error swallowed';
+    EXCEPTION WHEN division_by_zero THEN
+      IF SQLERRM IS DISTINCT FROM 'division by zero' THEN RAISE; END IF;
+    END;
+    IF pg_temp.saved_cleaned() IS DISTINCT FROM true
+      OR (SELECT last_value FROM pg_temp.saved_attempts) IS DISTINCT FROM attempt::bigint
+      OR (SELECT count(*) FROM pg_catalog.pg_cursors) IS DISTINCT FROM portals
+      OR pg_temp.saved_read(1) IS DISTINCT FROM 52 THEN RAISE EXCEPTION 'saved failure replay, cleanup or fresh-session recovery'; END IF;
+  END LOOP;
+  IF pg_temp.saved_fail(1) IS DISTINCT FROM 42
+    OR (SELECT last_value FROM pg_temp.saved_attempts) IS DISTINCT FROM 4::bigint
+    THEN RAISE EXCEPTION 'saved success replay or recovery'; END IF;
+END $$;
+ROLLBACK;
+-- The same owner survives a transaction containing DDL and caught native errors.
+DO $$ BEGIN
+  IF pg_temp.saved_read(1) IS DISTINCT FROM 42 OR pg_temp.saved_result() IS DISTINCT FROM 42
+    OR pg_temp.saved_fail(1) IS DISTINCT FROM 42
+    OR (SELECT last_value FROM pg_temp.saved_attempts) IS DISTINCT FROM 5::bigint
+    OR NOT EXISTS (SELECT FROM pg_temp.saved_context WHERE backend=pg_backend_pid() AND path=current_setting('search_path'))
+    THEN RAISE EXCEPTION 'saved execution or backend/search_path after DDL/error rollback'; END IF;
+  PERFORM pg_temp.saved_close();
+  PERFORM pg_temp.saved_close();
+EXCEPTION WHEN OTHERS THEN
+  PERFORM pg_temp.saved_close();
+  RAISE;
+END $$;
+DROP FUNCTION pg_temp.saved_make(),pg_temp.saved_read(integer),pg_temp.saved_result(),pg_temp.saved_search(),
+  pg_temp.saved_fail(integer),pg_temp.saved_cleaned(),pg_temp.saved_close(),pg_temp.saved_fault(integer);
+DROP TABLE pg_temp.saved_source,pg_temp.saved_result,pg_temp.pg_settings,pg_temp.saved_context;
+DROP SEQUENCE pg_temp.saved_attempts;
+DO $$ BEGIN
+  IF to_regclass('pg_temp.saved_source') IS NOT NULL OR to_regclass('pg_temp.saved_result') IS NOT NULL
+    OR to_regclass('pg_temp.pg_settings') IS NOT NULL OR to_regclass('pg_temp.saved_attempts') IS NOT NULL
+    OR to_regclass('pg_temp.saved_context') IS NOT NULL
+    OR to_regprocedure('pg_temp.saved_make()') IS NOT NULL OR to_regprocedure('pg_temp.saved_read(integer)') IS NOT NULL
+    OR to_regprocedure('pg_temp.saved_result()') IS NOT NULL OR to_regprocedure('pg_temp.saved_search()') IS NOT NULL
+    OR to_regprocedure('pg_temp.saved_fail(integer)') IS NOT NULL OR to_regprocedure('pg_temp.saved_cleaned()') IS NOT NULL
+    OR to_regprocedure('pg_temp.saved_close()') IS NOT NULL OR to_regprocedure('pg_temp.saved_fault(integer)') IS NOT NULL
+    THEN RAISE EXCEPTION 'saved temporary fixtures escaped cleanup'; END IF;
+END $$;
+-- Scroll plans, not portals, survive real transactions and native revalidation.
+BEGIN;
+CREATE TEMP TABLE scroll_source(n integer);
+INSERT INTO scroll_source VALUES(1),(2),(3),(4);
+CREATE TEMP TABLE scroll_writes(n integer);
+CREATE TEMP SEQUENCE scroll_attempts;
+CREATE FUNCTION pg_temp.scroll_fault(n integer) RETURNS integer LANGUAGE plpgsql VOLATILE AS $$
+BEGIN
+  PERFORM nextval('pg_temp.scroll_attempts');
+  IF n=3 THEN RETURN 1/(n-3); END IF;
+  RETURN n;
+END $$;
+CREATE FUNCTION pg_temp.scroll_make() RETURNS void AS '$libdir/pgzx_unit','pgzx_scroll_make' LANGUAGE C;
+CREATE FUNCTION pg_temp.scroll_read() RETURNS integer AS '$libdir/pgzx_unit','pgzx_scroll_read' LANGUAGE C;
+CREATE FUNCTION pg_temp.scroll_close() RETURNS void AS '$libdir/pgzx_unit','pgzx_scroll_close' LANGUAGE C;
+CREATE FUNCTION pg_temp.scroll_lock() RETURNS void AS '$libdir/pgzx_unit','pgzx_scroll_lock' LANGUAGE C;
+CREATE FUNCTION pg_temp.scroll_write(boolean,boolean,integer) RETURNS void AS '$libdir/pgzx_unit','pgzx_scroll_write' LANGUAGE C;
+CREATE FUNCTION pg_temp.scroll_fail(boolean) RETURNS void AS '$libdir/pgzx_unit','pgzx_scroll_fail' LANGUAGE C;
+CREATE FUNCTION pg_temp.scroll_progress() RETURNS integer AS '$libdir/pgzx_unit','pgzx_scroll_progress' LANGUAGE C;
+CREATE FUNCTION pg_temp.scroll_cleaned() RETURNS boolean AS '$libdir/pgzx_unit','pgzx_scroll_cleaned' LANGUAGE C;
+CREATE FUNCTION pg_temp.scroll_transition() RETURNS trigger AS '$libdir/pgzx_unit','pgzx_scroll_transition' LANGUAGE C;
+CREATE FUNCTION pg_temp.scroll_transition_result() RETURNS integer AS '$libdir/pgzx_unit','pgzx_scroll_transition_result' LANGUAGE C;
+DO $$ BEGIN PERFORM pg_temp.scroll_make(); END $$;
+COMMIT;
+BEGIN;
+DO $$ BEGIN
+  IF pg_temp.scroll_read() IS DISTINCT FROM 32 OR pg_temp.scroll_read() IS DISTINCT FROM 32 THEN RAISE EXCEPTION 'wrong scroll result'; END IF;
+END $$;
+UPDATE pg_temp.scroll_source SET n=n*10;
+DO $$ BEGIN
+  IF pg_temp.scroll_read() IS DISTINCT FROM 320 THEN RAISE EXCEPTION 'scroll transaction snapshot'; END IF;
+END $$;
+ROLLBACK;
+DO $$ BEGIN
+  IF pg_temp.scroll_read() IS DISTINCT FROM 32 THEN RAISE EXCEPTION 'scroll rollback or fresh position'; END IF;
+END $$;
+BEGIN;
+ALTER TABLE pg_temp.scroll_source ADD COLUMN unused text;
+DO $$ BEGIN
+  IF pg_temp.scroll_read() IS DISTINCT FROM 32 THEN RAISE EXCEPTION 'scroll compatible ALTER revalidation'; END IF;
+END $$;
+DROP TABLE pg_temp.scroll_source;
+CREATE TEMP TABLE scroll_source(n integer);
+INSERT INTO pg_temp.scroll_source VALUES(5),(6),(7),(8);
+DO $$ BEGIN
+  IF pg_temp.scroll_read() IS DISTINCT FROM 76 THEN RAISE EXCEPTION 'scroll DROP/CREATE revalidation'; END IF;
+END $$;
+ROLLBACK;
+DO $$ BEGIN
+  IF pg_temp.scroll_read() IS DISTINCT FROM 32 THEN RAISE EXCEPTION 'scroll DDL rollback revalidation'; END IF;
+END $$;
+BEGIN;
+CREATE TEMP TABLE scroll_changes(n integer);
+CREATE TRIGGER scroll_changed AFTER INSERT ON scroll_changes REFERENCING NEW TABLE AS changed FOR EACH STATEMENT EXECUTE FUNCTION pg_temp.scroll_transition();
+INSERT INTO scroll_changes VALUES(4),(1),(3),(2);
+DO $$ BEGIN
+  IF pg_temp.scroll_transition_result() IS DISTINCT FROM 32 OR pg_temp.scroll_read() IS DISTINCT FROM 32 THEN RAISE EXCEPTION 'scroll transition navigation or saved owner damaged'; END IF;
+END $$;
+ROLLBACK;
+DO $$
+DECLARE portals bigint; retained boolean; operation integer; expected integer[];
+BEGIN
+  SELECT count(*) INTO portals FROM pg_catalog.pg_cursors;
+  BEGIN
+    PERFORM pg_temp.scroll_lock();
+    RAISE EXCEPTION 'SCROLL with row lock accepted';
+  EXCEPTION WHEN SQLSTATE '0A000' THEN
+    IF SQLERRM IS DISTINCT FROM 'DECLARE SCROLL CURSOR ... FOR UPDATE/SHARE is not supported' THEN RAISE; END IF;
+  END;
+  IF pg_temp.scroll_cleaned() IS DISTINCT FROM true OR pg_temp.scroll_progress() IS DISTINCT FROM 1
+    OR (SELECT count(*) FROM pg_catalog.pg_cursors) IS DISTINCT FROM portals
+    OR pg_temp.scroll_read() IS DISTINCT FROM 32 THEN RAISE EXCEPTION 'scroll lock cleanup or recovery'; END IF;
+  FOREACH retained IN ARRAY ARRAY[false,true] LOOP
+    FOR operation IN 0..2 LOOP
+      IF operation>0 THEN INSERT INTO pg_temp.scroll_writes VALUES(42); END IF;
+      expected := CASE WHEN operation=0 THEN NULL::integer[] ELSE ARRAY[42] END;
+      BEGIN
+        PERFORM pg_temp.scroll_write(retained,true,operation);
+        RAISE EXCEPTION 'read-only scroll DML RETURNING accepted';
+      EXCEPTION WHEN SQLSTATE '0A000' THEN
+        IF SQLERRM IS DISTINCT FROM (ARRAY['INSERT','UPDATE','DELETE'])[operation+1] || ' is not allowed in a non-volatile function' THEN RAISE; END IF;
+      END;
+      IF pg_temp.scroll_cleaned() IS DISTINCT FROM true OR pg_temp.scroll_progress() IS DISTINCT FROM 1
+        OR (SELECT array_agg(n) FROM pg_temp.scroll_writes) IS DISTINCT FROM expected
+        OR (SELECT count(*) FROM pg_catalog.pg_cursors) IS DISTINCT FROM portals THEN RAISE EXCEPTION 'scroll read_only ignored, late failure or leaked portal'; END IF;
+      PERFORM pg_temp.scroll_write(retained,false,operation);
+      IF pg_temp.scroll_cleaned() IS DISTINCT FROM true OR pg_temp.scroll_progress() IS DISTINCT FROM 2
+        OR (SELECT array_agg(n) FROM pg_temp.scroll_writes) IS DISTINCT FROM expected
+        OR (SELECT count(*) FROM pg_catalog.pg_cursors) IS DISTINCT FROM portals THEN RAISE EXCEPTION 'scroll DML RETURNING was not rejected before write or leaked portal'; END IF;
+      DELETE FROM pg_temp.scroll_writes;
+    END LOOP;
+  END LOOP;
+END $$;
+-- Volatile predicate runs on navigation, including MOVE, rather than at open.
+DO $$
+DECLARE moving boolean; attempt integer; calls bigint := 0; portals bigint;
+BEGIN
+  SELECT count(*) INTO portals FROM pg_catalog.pg_cursors;
+  FOREACH moving IN ARRAY ARRAY[false,true] LOOP
+    FOR attempt IN 1..3 LOOP
+      BEGIN
+        PERFORM pg_temp.scroll_fail(moving);
+        RAISE EXCEPTION 'scroll navigation error swallowed';
+      EXCEPTION WHEN SQLSTATE '22012' THEN
+        IF SQLERRM IS DISTINCT FROM 'division by zero' THEN RAISE; END IF;
+      END;
+      calls := calls+3;
+      IF pg_temp.scroll_cleaned() IS DISTINCT FROM true OR pg_temp.scroll_progress() IS DISTINCT FROM 3
+        OR (SELECT last_value FROM pg_temp.scroll_attempts) IS DISTINCT FROM calls
+        OR (SELECT count(*) FROM pg_catalog.pg_cursors) IS DISTINCT FROM portals
+        OR pg_temp.scroll_read() IS DISTINCT FROM 32 THEN RAISE EXCEPTION 'scroll navigation progress, replay, cleanup or recovery'; END IF;
+    END LOOP;
+  END LOOP;
+END $$;
+DO $$ BEGIN
+  PERFORM pg_temp.scroll_close();
+  PERFORM pg_temp.scroll_close();
+  IF EXISTS (SELECT FROM pg_catalog.pg_backend_memory_contexts WHERE name='CachedPlanSource'
+      AND ident='SELECT n FROM pg_temp.scroll_source ORDER BY n')
+    OR EXISTS (SELECT FROM pg_catalog.pg_cursors WHERE statement='SELECT n FROM pg_temp.scroll_source ORDER BY n')
+    THEN RAISE EXCEPTION 'scroll saved plan or portal escaped explicit close'; END IF;
+END $$;
+DROP FUNCTION pg_temp.scroll_make(),pg_temp.scroll_read(),pg_temp.scroll_close(),pg_temp.scroll_lock(),
+  pg_temp.scroll_write(boolean,boolean,integer),pg_temp.scroll_fail(boolean),pg_temp.scroll_progress(),pg_temp.scroll_cleaned(),
+  pg_temp.scroll_transition(),pg_temp.scroll_transition_result(),pg_temp.scroll_fault(integer);
+DROP TABLE pg_temp.scroll_source,pg_temp.scroll_writes;
+DROP SEQUENCE pg_temp.scroll_attempts;
+DO $$ BEGIN
+  IF to_regclass('pg_temp.scroll_source') IS NOT NULL OR to_regclass('pg_temp.scroll_writes') IS NOT NULL
+    OR to_regclass('pg_temp.scroll_changes') IS NOT NULL OR to_regclass('pg_temp.scroll_attempts') IS NOT NULL
+    OR EXISTS (SELECT FROM pg_catalog.pg_proc WHERE pronamespace=pg_my_temp_schema() AND proname LIKE 'scroll_%')
+    THEN RAISE EXCEPTION 'scroll temporary fixtures escaped cleanup'; END IF;
+END $$;
+-- WITH HOLD: each call uses a new SPI frame in this backend.
+CREATE FUNCTION pg_temp.hold_open(boolean) RETURNS void AS '$libdir/pgzx_unit','pgzx_hold_open' LANGUAGE C;
+CREATE FUNCTION pg_temp.hold_next(boolean) RETURNS integer AS '$libdir/pgzx_unit','pgzx_hold_next' LANGUAGE C;
+CREATE FUNCTION pg_temp.hold_close(boolean) RETURNS void AS '$libdir/pgzx_unit','pgzx_hold_close' LANGUAGE C;
+CREATE FUNCTION pg_temp.hold_move(integer) RETURNS bigint AS '$libdir/pgzx_unit','pgzx_hold_move' LANGUAGE C;
+CREATE FUNCTION pg_temp.hold_probe(text) RETURNS void AS '$libdir/pgzx_unit','pgzx_hold_probe' LANGUAGE C;
+CREATE FUNCTION pg_temp.hold_stale(scrolling boolean) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  BEGIN
+    PERFORM pg_temp.hold_next(scrolling);
+    RAISE EXCEPTION 'stale hold cursor fetched';
+  EXCEPTION WHEN SQLSTATE 'XX000' THEN
+    IF SQLERRM IS DISTINCT FROM 'Unexpected error: SPIClosed' THEN RAISE; END IF;
+  END;
+  PERFORM pg_temp.hold_close(scrolling);
+END $$;
+CREATE TEMP TABLE hold_data(n integer);
+INSERT INTO hold_data VALUES (4),(1),(3),(2);
+CREATE TEMP VIEW hold_source AS SELECT n FROM hold_data ORDER BY n;
+BEGIN;
+DO $$ BEGIN
+  PERFORM pg_temp.hold_open(false);
+  IF pg_temp.hold_next(false) IS DISTINCT FROM 1 THEN RAISE EXCEPTION 'first forward row'; END IF;
+END $$;
+SAVEPOINT creating;
+DO $$ BEGIN
+  PERFORM pg_temp.hold_open(true);
+  IF pg_temp.hold_next(true) IS DISTINCT FROM 1 THEN RAISE EXCEPTION 'first scroll row'; END IF;
+  IF (SELECT array_agg(is_scrollable ORDER BY is_scrollable) FROM pg_cursors WHERE is_holdable)
+      IS DISTINCT FROM ARRAY[false,true] THEN RAISE EXCEPTION 'hold flags'; END IF;
+END $$;
+RELEASE SAVEPOINT creating;
+COMMIT;
+UPDATE hold_data SET n=n+10;
+DROP VIEW hold_source;
+DROP TABLE hold_data;
+BEGIN;
+SAVEPOINT reading;
+DO $$ BEGIN
+  IF pg_temp.hold_next(false) IS DISTINCT FROM 2 OR pg_temp.hold_next(true) IS DISTINCT FROM 2
+    THEN RAISE EXCEPTION 'hold position after commit and source changes'; END IF;
+END $$;
+ROLLBACK TO reading;
+DO $$ BEGIN
+  IF pg_temp.hold_next(true) IS DISTINCT FROM 3 THEN RAISE EXCEPTION 'savepoint rewound scroll'; END IF;
+END $$;
+ROLLBACK;
+DO $$ DECLARE portal text; n integer; BEGIN
+  IF pg_temp.hold_next(false) IS DISTINCT FROM 3 OR pg_temp.hold_next(true) IS DISTINCT FROM 4
+    THEN RAISE EXCEPTION 'rollback rewound held rows'; END IF;
+  SELECT name INTO STRICT portal FROM pg_cursors WHERE is_holdable AND is_scrollable;
+  EXECUTE format('MOVE ABSOLUTE 1 FROM %I',portal);
+  IF pg_temp.hold_next(true) IS DISTINCT FROM 2 THEN RAISE EXCEPTION 'external MOVE ignored'; END IF;
+  IF pg_temp.hold_move(-1) IS DISTINCT FROM 1 THEN RAISE EXCEPTION 'negative absolute MOVE'; END IF;
+  EXECUTE format('FETCH RELATIVE 0 FROM %I',portal) INTO STRICT n;
+  IF n IS DISTINCT FROM 4 OR pg_temp.hold_next(true) IS NOT NULL THEN RAISE EXCEPTION 'held current row or EOF'; END IF;
+  PERFORM pg_temp.hold_close(true);
+  IF pg_temp.hold_next(false) IS DISTINCT FROM 4 THEN RAISE EXCEPTION 'forward owner damaged'; END IF;
+  IF pg_temp.hold_next(false) IS NOT NULL THEN RAISE EXCEPTION 'forward EOF'; END IF;
+  PERFORM pg_temp.hold_close(false);
+  IF EXISTS (SELECT FROM pg_cursors WHERE is_holdable) THEN RAISE EXCEPTION 'held portal leaked'; END IF;
+END $$;
+CREATE TEMP TABLE hold_source(n integer);
+INSERT INTO hold_source VALUES (42);
+BEGIN;
+DO $$ BEGIN PERFORM pg_temp.hold_open(false); END $$;
+ROLLBACK;
+DO $$ BEGIN PERFORM pg_temp.hold_stale(false); END $$;
+BEGIN;
+SAVEPOINT creating;
+DO $$ BEGIN PERFORM pg_temp.hold_open(true); END $$;
+ROLLBACK TO creating;
+DO $$ BEGIN PERFORM pg_temp.hold_stale(true); END $$;
+COMMIT;
+-- Compare actual DECLARE errors, not a generic callback failure.
+CREATE TEMP SEQUENCE hold_calls;
+DO $$ DECLARE q text; code text; msg text; BEGIN
+  FOREACH q IN ARRAY ARRAY['SELECT * FROM hold_source FOR UPDATE','SELECT * FROM hold_source FOR SHARE',
+    'WITH w AS (INSERT INTO hold_source VALUES(99) RETURNING n) SELECT * FROM w',
+    'INSERT INTO hold_source VALUES(99) RETURNING n'] LOOP
+    BEGIN
+      EXECUTE 'DECLARE native NO SCROLL CURSOR WITH HOLD FOR '||q;
+      RAISE EXCEPTION 'native accepted %',q;
+    EXCEPTION WHEN SQLSTATE '0A000' OR SQLSTATE '42601' THEN code := SQLSTATE; msg := SQLERRM; END;
+    BEGIN
+      PERFORM pg_temp.hold_probe(q);
+      RAISE EXCEPTION 'hold accepted %',q;
+    EXCEPTION WHEN SQLSTATE '0A000' OR SQLSTATE '42601' THEN
+      IF SQLSTATE IS DISTINCT FROM code OR SQLERRM IS DISTINCT FROM msg THEN RAISE; END IF;
+    END;
+  END LOOP;
+  BEGIN
+    PERFORM pg_temp.hold_probe('SELECT 1; SELECT nextval(''pg_temp.hold_calls'')');
+    RAISE EXCEPTION 'accepted trailing statement';
+  EXCEPTION WHEN SQLSTATE 'XX000' THEN
+    IF SQLERRM IS DISTINCT FROM 'Unexpected error: SPINotCursor' THEN RAISE; END IF;
+  END;
+  IF (SELECT is_called FROM hold_calls) OR EXISTS (SELECT FROM pg_cursors WHERE is_holdable)
+    THEN RAISE EXCEPTION 'trailing statement executed or failed open leaked'; END IF;
+END $$;
+DROP TABLE hold_source;
+-- A fetch fails on row two. Sequence increments survive exception rollback.
+CREATE TEMP VIEW hold_source AS SELECT 1/(2-nextval('hold_calls')::integer) AS n FROM generate_series(1,3);
+DO $$ BEGIN
+  PERFORM pg_temp.hold_open(false);
+  IF pg_temp.hold_next(false) IS DISTINCT FROM 1 THEN RAISE EXCEPTION 'early evaluation'; END IF;
+  BEGIN
+    PERFORM pg_temp.hold_next(false);
+    RAISE EXCEPTION 'fetch failure swallowed';
+  EXCEPTION WHEN SQLSTATE '22012' THEN NULL;
+  END;
+  PERFORM pg_temp.hold_stale(false);
+  IF (SELECT last_value FROM hold_calls) <> 2 OR EXISTS (SELECT FROM pg_cursors WHERE is_holdable)
+    THEN RAISE EXCEPTION 'failed fetch replayed or leaked'; END IF;
+END $$;
+-- Compare partial reads and commit-time evaluation with independent native cursors.
+ALTER SEQUENCE hold_calls RESTART;
+CREATE TEMP SEQUENCE native_calls;
+CREATE OR REPLACE TEMP VIEW hold_source AS SELECT nextval('hold_calls')::integer AS n FROM generate_series(1,4);
+CREATE FUNCTION pg_temp.hold_partial(scrolling boolean) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE c refcursor := 'native'; n integer;
+BEGIN
+  PERFORM pg_temp.hold_open(scrolling);
+  FOR i IN 1..2 LOOP
+    FETCH NEXT FROM c INTO n;
+    IF n IS DISTINCT FROM i OR pg_temp.hold_next(scrolling) IS DISTINCT FROM n THEN RAISE EXCEPTION 'partial volatile read'; END IF;
+  END LOOP;
+  IF (SELECT last_value FROM hold_calls) <> 2 THEN RAISE EXCEPTION 'eager materialization'; END IF;
+END $$;
+BEGIN;
+DECLARE native NO SCROLL CURSOR WITH HOLD FOR SELECT nextval('native_calls') FROM generate_series(1,4);
+DO $$ BEGIN PERFORM pg_temp.hold_partial(false); END $$;
+COMMIT;
+DO $$ DECLARE c refcursor := 'native'; n integer; BEGIN
+  IF (SELECT last_value FROM native_calls) <> 4 OR (SELECT last_value FROM hold_calls) <> 4
+    THEN RAISE EXCEPTION 'NO SCROLL commit evaluation'; END IF;
+  FETCH NEXT FROM c INTO n;
+  IF n IS DISTINCT FROM 3 OR pg_temp.hold_next(false) IS DISTINCT FROM n THEN RAISE EXCEPTION 'NO SCROLL position'; END IF;
+  PERFORM pg_temp.hold_close(false);
+END $$;
+CLOSE native;
+ALTER SEQUENCE hold_calls RESTART;
+ALTER SEQUENCE native_calls RESTART;
+BEGIN;
+DECLARE native SCROLL CURSOR WITH HOLD FOR SELECT nextval('native_calls') FROM generate_series(1,4);
+DO $$ BEGIN PERFORM pg_temp.hold_partial(true); END $$;
+COMMIT;
+DO $$ DECLARE c refcursor := 'native'; n integer; BEGIN
+  IF (SELECT last_value FROM native_calls) <> 6 OR (SELECT last_value FROM hold_calls) <> 6
+    THEN RAISE EXCEPTION 'SCROLL commit evaluation'; END IF;
+  FETCH NEXT FROM c INTO n;
+  IF n IS DISTINCT FROM 5 OR pg_temp.hold_next(true) IS DISTINCT FROM n THEN RAISE EXCEPTION 'SCROLL position after rewind'; END IF;
+  FETCH PRIOR FROM c INTO n;
+  PERFORM pg_temp.hold_move(1);
+  IF n IS DISTINCT FROM 4 OR pg_temp.hold_next(true) IS DISTINCT FROM n THEN RAISE EXCEPTION 'SCROLL volatile materialization'; END IF;
+END $$;
+CLOSE native;
+-- Replace the persisted cursor, not merely a portal in its creating frame.
+DO $$ DECLARE portal text; n integer; BEGIN
+  SELECT name INTO STRICT portal FROM pg_cursors WHERE is_holdable;
+  EXECUTE format('CLOSE %I',portal);
+  EXECUTE format('DECLARE %I SCROLL CURSOR WITH HOLD FOR SELECT 99',portal);
+  PERFORM pg_temp.hold_stale(true);
+  EXECUTE format('FETCH NEXT FROM %I',portal) INTO STRICT n;
+  IF n IS DISTINCT FROM 99 THEN RAISE EXCEPTION 'stale owner touched replacement'; END IF;
+  EXECUTE format('CLOSE %I',portal);
+END $$;
+-- Row three fails during persistence, not during DECLARE or the first fetch.
+ALTER SEQUENCE native_calls RESTART;
+ALTER SEQUENCE hold_calls RESTART;
+CREATE OR REPLACE TEMP VIEW hold_source AS SELECT 1/(3-nextval('hold_calls')::integer) AS n FROM generate_series(1,4);
+\set VERBOSITY sqlstate
+BEGIN;
+DECLARE native NO SCROLL CURSOR WITH HOLD FOR SELECT 1/(3-nextval('native_calls')::integer) FROM generate_series(1,4);
+DO $$ DECLARE c refcursor := 'native'; n integer; BEGIN
+  FETCH NEXT FROM c INTO n;
+  IF n IS DISTINCT FROM 0 THEN RAISE EXCEPTION 'native first row'; END IF;
+END $$;
+COMMIT;
+\set native_state :SQLSTATE
+BEGIN;
+DO $$ BEGIN
+  PERFORM pg_temp.hold_open(false);
+  IF pg_temp.hold_next(false) IS DISTINCT FROM 0 THEN RAISE EXCEPTION 'managed first row'; END IF;
+END $$;
+COMMIT;
+\set VERBOSITY default
+SELECT 1 / (:'native_state' = '22012' AND :'SQLSTATE' = :'native_state')::int AS commit_states_match \gset
+DO $$ BEGIN
+  PERFORM pg_temp.hold_stale(false);
+  IF (SELECT last_value FROM native_calls) <> 3 OR (SELECT last_value FROM hold_calls) <> 3
+    OR EXISTS (SELECT FROM pg_cursors WHERE is_holdable) THEN RAISE EXCEPTION 'commit failure replay or leak'; END IF;
+END $$;
+-- Recovery: the executor calls back into its own cursor only at COMMIT.
+CREATE FUNCTION pg_temp.hold_active(integer) RETURNS integer AS '$libdir/pgzx_unit','pgzx_hold_active' LANGUAGE C;
+CREATE OR REPLACE TEMP VIEW hold_source AS SELECT pg_temp.hold_active(i) AS n FROM generate_series(1,2) i;
+BEGIN;
+DO $$ BEGIN PERFORM pg_temp.hold_open(true); END $$;
+COMMIT;
+DO $$ BEGIN
+  IF pg_temp.hold_next(true) IS DISTINCT FROM 1 THEN RAISE EXCEPTION 'materialization reentry'; END IF;
+  PERFORM pg_temp.hold_close(true);
+END $$;
+-- The bound text and SQL NULL must survive the source frame, commit and table drop.
+CREATE FUNCTION pg_temp.hold_bind(text) RETURNS void AS '$libdir/pgzx_unit','pgzx_hold_bind' LANGUAGE C;
+CREATE FUNCTION pg_temp.hold_read_bound() RETURNS text AS '$libdir/pgzx_unit','pgzx_hold_read_bound' LANGUAGE C;
+CREATE TEMP TABLE hold_toast(t text);
+ALTER TABLE hold_toast ALTER COLUMN t SET STORAGE EXTERNAL;
+INSERT INTO hold_toast VALUES (repeat('abcd',16384));
+BEGIN;
+DO $$ BEGIN PERFORM pg_temp.hold_bind(t) FROM hold_toast; END $$;
+COMMIT;
+DROP TABLE hold_toast;
+DO $$ BEGIN
+  IF pg_temp.hold_read_bound() IS DISTINCT FROM repeat('abcd',16384) THEN RAISE EXCEPTION 'lost bound text'; END IF;
+  PERFORM pg_temp.hold_close(false);
+END $$;
+-- Each held result exceeds work_mem. Inspect only this backend's files on opt-in servers.
+CREATE OR REPLACE TEMP VIEW hold_source AS SELECT generate_series(1,50000) AS n;
+BEGIN;
+SET LOCAL work_mem='64kB';
+DECLARE native SCROLL CURSOR WITH HOLD FOR SELECT n FROM hold_source;
+MOVE FORWARD 2 FROM native;
+DO $$ BEGIN PERFORM pg_temp.hold_open(true); PERFORM pg_temp.hold_move(2); END $$;
+COMMIT;
+\if :pgzx_disposable
+CREATE TEMP VIEW hold_files AS SELECT * FROM pg_ls_tmpdir() WHERE starts_with(name,'pgsql_tmp'||pg_backend_pid()||'.') AND size > 65536;
+DO $$ BEGIN IF (SELECT count(*) FROM hold_files) <> 2 THEN RAISE EXCEPTION 'expected two spilled portals'; END IF; END $$;
+\endif
+DO $$ DECLARE c refcursor := 'native'; n integer; BEGIN
+  FETCH NEXT FROM c INTO n;
+  IF n IS DISTINCT FROM 3 OR pg_temp.hold_next(true) IS DISTINCT FROM n THEN RAISE EXCEPTION 'spill position'; END IF;
+  FETCH LAST FROM c INTO n;
+  PERFORM pg_temp.hold_move(-2);
+  IF n IS DISTINCT FROM 50000 OR pg_temp.hold_next(true) IS DISTINCT FROM n THEN RAISE EXCEPTION 'spill end'; END IF;
+END $$;
+CLOSE native;
+\if :pgzx_disposable
+DO $$ BEGIN IF (SELECT count(*) FROM hold_files) <> 1 THEN RAISE EXCEPTION 'expected managed spill'; END IF; END $$;
+\endif
+DO $$ BEGIN PERFORM pg_temp.hold_close(true); END $$;
+\if :pgzx_disposable
+DO $$ BEGIN IF EXISTS (SELECT FROM hold_files) THEN RAISE EXCEPTION 'spill leaked'; END IF; END $$;
+\endif
+\if :pgzx_disposable
+-- Materialized view population runs under SECURITY_RESTRICTED_OPERATION.
+BEGIN;
+CREATE SCHEMA pgzx_hold_test;
+CREATE FUNCTION pgzx_hold_test.managed(text) RETURNS void AS '$libdir/pgzx_unit','pgzx_hold_probe' LANGUAGE C;
+CREATE FUNCTION pgzx_hold_test.native(text) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN EXECUTE 'DECLARE native NO SCROLL CURSOR WITH HOLD FOR '||$1; END $$;
+DO $$ DECLARE msg text; BEGIN
+  BEGIN
+    CREATE MATERIALIZED VIEW pgzx_hold_test.mv AS SELECT 1 AS n FROM pgzx_hold_test.native('SELECT 1');
+    RAISE EXCEPTION 'native accepted restricted DECLARE';
+  EXCEPTION WHEN SQLSTATE '42501' THEN msg := SQLERRM; END;
+  BEGIN
+    CREATE MATERIALIZED VIEW pgzx_hold_test.mv AS SELECT 1 AS n FROM pgzx_hold_test.managed('SELECT 1');
+    RAISE EXCEPTION 'managed accepted restricted DECLARE';
+  EXCEPTION WHEN SQLSTATE '42501' THEN IF SQLERRM IS DISTINCT FROM msg THEN RAISE; END IF; END;
+END $$;
+ROLLBACK;
+-- A delegated DECLARE can be replaced before the utility hook returns.
+CREATE FUNCTION pg_temp.hold_replace(boolean) RETURNS void AS '$libdir/pgzx_unit','pgzx_hold_replace' LANGUAGE C;
+CREATE FUNCTION pg_temp.check_replace(scrolling boolean) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE c refcursor; n integer; BEGIN
+  PERFORM pg_temp.hold_replace(scrolling);
+  SELECT name INTO STRICT c FROM pg_cursors WHERE is_holdable AND is_scrollable = scrolling;
+  FETCH NEXT FROM c INTO n;
+  IF n IS DISTINCT FROM 99 THEN RAISE EXCEPTION 'replacement was changed'; END IF;
+  CLOSE c;
+END $$;
+DO $$ BEGIN PERFORM pg_temp.check_replace(false); END $$;
+DO $$ BEGIN PERFORM pg_temp.check_replace(true); END $$;
+-- Even on assertion failure, never commit a portal damaged by ExecutorFinish.
+BEGIN;
+CREATE FUNCTION pg_temp.hold_close_probe(boolean) RETURNS void AS '$libdir/pgzx_unit','pgzx_hold_close_probe' LANGUAGE C;
+DO $$ BEGIN
+  PERFORM pg_temp.hold_open(true);
+  BEGIN
+    PERFORM pg_temp.hold_close_probe(false);
+    RAISE EXCEPTION 'expected managed close failure';
+  EXCEPTION WHEN SQLSTATE 'P0001' THEN IF SQLERRM IS DISTINCT FROM 'held executor finish failed' THEN RAISE; END IF; END;
+  IF NOT EXISTS (SELECT FROM pg_cursors WHERE is_holdable) THEN RAISE EXCEPTION 'lost parent portal'; END IF;
+  PERFORM pg_temp.hold_close_probe(true);
+  IF EXISTS (SELECT FROM pg_cursors WHERE is_holdable) THEN RAISE EXCEPTION 'failed close leaked'; END IF;
+END $$;
+ROLLBACK;
+-- Caught external CLOSE must not leave a broken portal eligible for persistence.
+CREATE FUNCTION pg_temp.hold_external_close() RETURNS void AS '$libdir/pgzx_unit','pgzx_hold_external_close' LANGUAGE C;
+BEGIN;
+DO $$ BEGIN PERFORM pg_temp.hold_open(true); PERFORM pg_temp.hold_external_close(); END $$;
+COMMIT;
+DO $$ BEGIN
+  IF EXISTS (SELECT FROM pg_cursors WHERE is_holdable) THEN RAISE EXCEPTION 'failed hold survived commit'; END IF;
+  PERFORM pg_temp.hold_stale(true);
+END $$;
+\endif
+-- The nested enum can change identity without changing its parent composite.
+\if :pgzx_disposable
+\set ON_ERROR_STOP on
+BEGIN;
+CREATE SCHEMA pgzx_hold_test;
+CREATE TYPE pgzx_hold_test.mood AS ENUM ('ok','sad');
+CREATE TYPE pgzx_hold_test.box AS (m pgzx_hold_test.mood, items integer[]);
+CREATE FUNCTION pg_temp.hold_named_open(pgzx_hold_test.box) RETURNS void AS '$libdir/pgzx_unit','pgzx_hold_named_open' LANGUAGE C;
+CREATE FUNCTION pg_temp.hold_named_check() RETURNS void AS '$libdir/pgzx_unit','pgzx_hold_named_check' LANGUAGE C;
+DO $$ BEGIN PERFORM pg_temp.hold_named_open(ROW('sad','[-1:1]={4,NULL,6}')::pgzx_hold_test.box); END $$;
+COMMIT;
+BEGIN;
+DO $$ DECLARE parent oid := 'pgzx_hold_test.box'::regtype; child oid := 'pgzx_hold_test.mood'::regtype; BEGIN
+  PERFORM pg_temp.hold_named_check();
+  IF parent <> 'pgzx_hold_test.box'::regtype OR child = 'pgzx_hold_test.mood'::regtype
+    OR EXISTS (SELECT FROM pg_cursors WHERE is_holdable) THEN RAISE EXCEPTION 'nested OID change or cursor cleanup'; END IF;
+END $$;
+DROP FUNCTION pg_temp.hold_named_open(pgzx_hold_test.box),pg_temp.hold_named_check();
+DROP TYPE pgzx_hold_test.box;
+DROP TYPE pgzx_hold_test.mood,pgzx_hold_test.prior;
+DROP SCHEMA pgzx_hold_test;
+COMMIT;
+\set ON_ERROR_STOP off
+\endif
+-- Session-wide cleanup belongs last: DISCARD ALL drops the temporary callbacks too.
+DO $$ BEGIN PERFORM pg_temp.hold_open(false); PERFORM pg_temp.hold_open(true); END $$;
+CLOSE ALL;
+DO $$ BEGIN PERFORM pg_temp.hold_stale(false); PERFORM pg_temp.hold_stale(true); END $$;
+DO $$ BEGIN PERFORM pg_temp.hold_open(false); END $$;
+DISCARD ALL;
+CREATE FUNCTION pg_temp.hold_next(boolean) RETURNS integer AS '$libdir/pgzx_unit','pgzx_hold_next' LANGUAGE C;
+CREATE FUNCTION pg_temp.hold_close(boolean) RETURNS void AS '$libdir/pgzx_unit','pgzx_hold_close' LANGUAGE C;
+DO $$ BEGIN
+  BEGIN
+    PERFORM pg_temp.hold_next(false);
+    RAISE EXCEPTION 'held rows survived DISCARD ALL';
+  EXCEPTION WHEN SQLSTATE 'XX000' THEN
+    IF SQLERRM IS DISTINCT FROM 'Unexpected error: SPIClosed' THEN RAISE; END IF;
+  END;
+  PERFORM pg_temp.hold_close(false);
+  IF EXISTS (SELECT FROM pg_cursors WHERE is_holdable) THEN RAISE EXCEPTION 'held cursor survived DISCARD ALL'; END IF;
+END $$;
+-- Disconnect with a live held portal, then check a new backend in the same database.
+CREATE FUNCTION pg_temp.hold_open(boolean) RETURNS void AS '$libdir/pgzx_unit','pgzx_hold_open' LANGUAGE C;
+CREATE TEMP VIEW hold_source AS SELECT 1 AS n;
+DO $$ BEGIN PERFORM pg_temp.hold_open(false); END $$;
+SELECT pg_backend_pid() AS old_pid FROM pg_cursors WHERE is_holdable \gset
+\connect -
+SELECT 1 / (pg_backend_pid() <> :old_pid AND NOT EXISTS (SELECT FROM pg_cursors WHERE is_holdable))::int AS disconnected \gset

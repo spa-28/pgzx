@@ -2,6 +2,7 @@ const std = @import("std");
 const pg = @import("pgzx_pgsys");
 const named = @import("named.zig");
 const codec = @import("codec.zig");
+const callChecked = @import("function.zig").callChecked;
 const mem = @import("../mem.zig");
 const varlena = @import("varlena.zig");
 const Origin = @import("bytea.zig").Bytea.Origin;
@@ -40,14 +41,14 @@ pub fn Custom(comptime id: named.Identity, comptime Codec: type) type {
             const destination = pg.CurrentMemoryContext;
             var scratch = try mem.createTempAllocSet("pgzx custom copy", .{ .parent = destination });
             defer scratch.deinit();
-            const bytes = try Codec.encode(self.value);
+            const bytes = try callChecked([]const u8, Codec.encode, .{self.value});
             try checkLength(Self, bytes.len);
             var bound = mem.MemoryContextAllocator.init(destination, .{});
             const backing = try bound.allocator().dupe(u8, bytes);
             errdefer bound.allocator().free(backing);
             const old = pg.MemoryContextSwitchTo(destination);
             defer _ = pg.MemoryContextSwitchTo(old);
-            return .{ .value = try Codec.decode(backing), .origin = .{ .context = destination }, .backing = backing };
+            return .{ .value = try callChecked(Codec.Value, Codec.decode, .{backing}), .origin = .{ .context = destination }, .backing = backing };
         }
     };
 }
@@ -109,15 +110,15 @@ pub fn read(comptime T: type, value: pg.Datum, storage: codec.Storage) !T {
         errdefer bound.allocator().free(backing);
         const previous = pg.MemoryContextSwitchTo(storage.copy);
         defer _ = pg.MemoryContextSwitchTo(previous);
-        return .{ .value = try T.CodecType.decode(backing), .origin = .{ .context = storage.copy }, .backing = backing };
+        return .{ .value = try callChecked(T.CodecType.Value, T.CodecType.decode, .{backing}), .origin = .{ .context = storage.copy }, .backing = backing };
     }
-    return .{ .value = try T.CodecType.decode(source), .origin = if (storage == .borrowed) .borrowed else .argument };
+    return .{ .value = try callChecked(T.CodecType.Value, T.CodecType.decode, .{source}), .origin = if (storage == .borrowed) .borrowed else .argument };
 }
 
 pub fn write(comptime T: type, value: T, destination: pg.MemoryContext) !pg.Datum {
     // Do not call user hooks or touch expired bytes on the rejected path.
     if (value.origin == .borrowed) return error.BorrowedResult;
-    const bytes = try T.CodecType.encode(value.value);
+    const bytes = try callChecked([]const u8, T.CodecType.encode, .{value.value});
     try checkLength(T, bytes.len);
     if (T.CodecType.storage.length == null) return @intFromPtr(try varlena.make(destination, bytes));
     var bound = mem.MemoryContextAllocator.init(destination, .{});

@@ -1,7 +1,9 @@
+const std = @import("std");
 const pg = @import("pgzx_pgsys");
+const spi = @import("../spi.zig");
+const mem = @import("../mem.zig");
 const codec = @import("codec.zig");
 const function = @import("function.zig");
-const fmgr = @import("../fmgr.zig");
 const err = @import("../err.zig");
 
 pub const TriggerAction = enum { proceed, skip };
@@ -23,6 +25,151 @@ pub const Trigger = struct {
     _original_new: pg.HeapTuple,
     _destination: pg.MemoryContext,
     _generation: u64,
+    _data: *const pg.TriggerData,
+
+    const TransitionNames = struct { old: ?[:0]const u8, new: ?[:0]const u8 };
+
+    fn transitionNames(self: *const Trigger) !TransitionNames {
+        const data = self._data;
+        if (data.type != pg.T_TriggerData or data.tg_relation == null or
+            data.tg_relation.*.rd_att == null or data.tg_trigger == null)
+            return error.SqlTriggerContext;
+        const metadata = data.tg_trigger.*;
+        const old_name: ?[:0]const u8 = if (metadata.tgoldtable == null) null else std.mem.span(metadata.tgoldtable);
+        const new_name: ?[:0]const u8 = if (metadata.tgnewtable == null) null else std.mem.span(metadata.tgnewtable);
+        if ((old_name != null) != (data.tg_oldtable != null) or
+            (new_name != null) != (data.tg_newtable != null)) return error.SqlTriggerContext;
+        if (old_name != null or new_name != null) {
+            if (data.tg_event & pg.TRIGGER_EVENT_TIMINGMASK != pg.TRIGGER_EVENT_AFTER or
+                metadata.tgdeferrable or metadata.tginitdeferred) return error.SqlTriggerContext;
+            const event = data.tg_event & pg.TRIGGER_EVENT_OPMASK;
+            if (old_name) |name| {
+                if (name.len == 0 or (event != pg.TRIGGER_EVENT_UPDATE and event != pg.TRIGGER_EVENT_DELETE))
+                    return error.SqlTriggerContext;
+            }
+            if (new_name) |name| {
+                if (name.len == 0 or (event != pg.TRIGGER_EVENT_INSERT and event != pg.TRIGGER_EVENT_UPDATE))
+                    return error.SqlTriggerContext;
+                if (old_name) |old_name_value| {
+                    if (std.mem.eql(u8, old_name_value, name)) return error.SqlTriggerContext;
+                }
+            }
+        }
+        return .{ .old = old_name, .new = new_name };
+    }
+
+    /// Borrowed native alias, available only during this callback and only when
+    /// its transition store exists. No REFERENCING means no alias, not a row set.
+    pub fn oldTableName(self: *const Trigger) ?[]const u8 {
+        self.check() catch return null;
+        return (self.transitionNames() catch return null).old;
+    }
+
+    pub fn newTableName(self: *const Trigger) ?[]const u8 {
+        self.check() catch return null;
+        return (self.transitionNames() catch return null).new;
+    }
+
+    /// Register this invocation's native stores once in a new child SPI frame.
+    /// Deinit readers before `defer pgzx.spi.finish()`; neither the session nor
+    /// plans/cursors created in it may escape the callback. Nested ordinary
+    /// sessions do not inherit registration and cannot use this handle.
+    pub fn connectTransitions(self: *Trigger) !TransitionTables {
+        try self.check();
+        const names = try self.transitionNames();
+        if (names.old == null and names.new == null) return error.SqlTriggerOperation;
+        const session = try spi.connectTransitions(@constCast(self._data));
+        errdefer spi.finish();
+        var allocator = mem.MemoryContextAllocator.init(session.work, .{});
+        var full_read = true;
+        if (comptime pg.PG_VERSION_NUM >= 180000) {
+            const desc = self._data.tg_relation.*.rd_att;
+            var column: c_int = 1;
+            var oid: pg.Oid = pg.InvalidOid;
+            var typmod: i32 = -1;
+            while (pg.pgzx_tuple_attribute(desc, column, &oid, &typmod)) : (column += 1) {
+                if (oid == pg.InvalidOid) continue;
+                if (pg.pgzx_tuple_generation(desc, column) == pg.ATTRIBUTE_GENERATED_VIRTUAL) {
+                    full_read = false;
+                    break;
+                }
+            }
+        }
+        return .{
+            .session = session,
+            ._old_statement = if (names.old) |name| try transitionStatement(name, allocator.allocator()) else null,
+            ._new_statement = if (names.new) |name| try transitionStatement(name, allocator.allocator()) else null,
+            ._full_read = full_read,
+        };
+    }
+
+    fn transitionStatement(name: [:0]const u8, allocator: std.mem.Allocator) ![:0]const u8 {
+        const quoted = try err.wrap(pg.quote_identifier, .{name.ptr});
+        return std.fmt.allocPrintSentinel(allocator, "SELECT * FROM {s}", .{std.mem.span(quoted)}, 0);
+    }
+
+    pub const TransitionTables = struct {
+        session: spi.Session,
+        _old_statement: ?[:0]const u8,
+        _new_statement: ?[:0]const u8,
+        _full_read: bool,
+
+        pub fn oldRows(self: TransitionTables, comptime T: type) !spi.RowsOf(T) {
+            return self.readRows(T, self._old_statement);
+        }
+
+        pub fn newRows(self: TransitionTables, comptime T: type) !spi.RowsOf(T) {
+            return self.readRows(T, self._new_statement);
+        }
+
+        fn readRows(self: TransitionTables, comptime T: type, statement: ?[:0]const u8) !spi.RowsOf(T) {
+            const width = comptime transitionWidth(T);
+            const query = statement orelse return error.SqlTriggerOperation;
+            // Virtual columns are not stored in these tuples. Explicit safe
+            // projections remain available through session.query[Typed].
+            if (!self._full_read) return error.SqlTriggerOperation;
+            // queryTyped checks the frame before dereferencing session-owned SQL.
+            var rows = try self.session.queryTyped(T, query, .{});
+            errdefer rows.deinit();
+            const table = rows.rows.spi_frame.tuptable orelse return error.SqlTypeMismatch;
+            const desc = table.*.tupdesc;
+            var oid: pg.Oid = pg.InvalidOid;
+            var typmod: i32 = -1;
+            if (desc == null or pg.pgzx_tuple_attribute(desc, @intCast(width + 1), &oid, &typmod))
+                return error.SqlTypeMismatch;
+            if (comptime codec.describe(T) != null) {
+                try transitionColumn(T, desc, 1);
+            } else {
+                inline for (@typeInfo(T).@"struct".field_types, 1..) |Field, column|
+                    try transitionColumn(Field, desc, column);
+            }
+            return rows;
+        }
+    };
+
+    fn transitionWidth(comptime T: type) usize {
+        // Scalar wrappers (including named composites) are structs as well.
+        if (codec.describe(T)) |d| {
+            if (d.kind == .void_result) @compileError("pgzx.sql: transition row cannot be void");
+            return 1;
+        }
+        const info = @typeInfo(T);
+        if (info != .@"struct" or info.@"struct".is_tuple or info.@"struct".field_names.len == 0)
+            @compileError("pgzx.sql: transition row must be a scalar or named row struct");
+        for (info.@"struct".field_names, info.@"struct".field_types, info.@"struct".field_attrs) |name, Field, attrs| {
+            const d = codec.describe(Field) orelse @compileError("pgzx.sql: unsupported transition field: " ++ name);
+            if (d.kind == .void_result or attrs.@"comptime")
+                @compileError("pgzx.sql: invalid transition field: " ++ name);
+        }
+        return info.@"struct".field_names.len;
+    }
+
+    fn transitionColumn(comptime T: type, desc: pg.TupleDesc, column: c_int) !void {
+        var oid: pg.Oid = pg.InvalidOid;
+        var typmod: i32 = -1;
+        if (!pg.pgzx_tuple_attribute(desc, column, &oid, &typmod) or oid == pg.InvalidOid or
+            !try codec.accepts(T, oid)) return error.SqlTypeMismatch;
+    }
 
     /// OLD contains stored generated values, but never virtual ones.
     pub fn old(self: *Trigger, comptime T: type, column: c_int) !T {
@@ -35,7 +182,7 @@ pub const Trigger = struct {
         return self.read(T, column, .new);
     }
 
-    fn check(self: *Trigger) !void {
+    fn check(self: *const Trigger) !void {
         if (self._generation != err.errorGeneration()) return error.PGErrorStack;
     }
 
@@ -99,7 +246,7 @@ pub fn validate(comptime callback: anytype) void {
 
 /// Export a data-change trigger callback. SQL declares RETURNS trigger with no
 /// SQL arguments. AFTER/statement actions are ignored; .skip is a null tuple
-/// pointer, never SQL NULL. No event triggers or transition table API.
+/// pointer, never SQL NULL. Event triggers use the separate event trigger API.
 pub inline fn trigger(comptime name: []const u8, comptime callback: anytype) void {
     comptime validate(callback);
     const Wrapper = struct {
@@ -109,8 +256,7 @@ pub inline fn trigger(comptime name: []const u8, comptime callback: anytype) voi
             return @intFromPtr(tuple);
         }
     };
-    fmgr.PG_FUNCTION_INFO_V1(name);
-    @export(&Wrapper.call, .{ .name = name });
+    function.exportCallback(name, &Wrapper.call);
 }
 
 pub fn invoke(comptime callback: anytype, fcinfo: pg.FunctionCallInfo) !pg.HeapTuple {
@@ -156,19 +302,12 @@ pub fn invoke(comptime callback: anytype, fcinfo: pg.FunctionCallInfo) !pg.HeapT
         ._original_new = null,
         ._destination = pg.CurrentMemoryContext,
         ._generation = err.errorGeneration(),
+        ._data = data,
     };
     if (level == .row and ((event != .insert and t._old == null) or
         (event != .delete and t._new == null))) return error.SqlTriggerContext;
     t._original_new = t._new;
-    const Return = @typeInfo(@TypeOf(callback)).@"fn".return_type.?;
-    const action = if (@typeInfo(Return) == .error_union)
-        @call(.no_suspend, callback, .{&t}) catch |e| {
-            try t.check();
-            return e;
-        }
-    else
-        @call(.no_suspend, callback, .{&t});
-    try t.check();
+    const action = try function.callChecked(TriggerAction, callback, .{&t});
     if (level == .statement or timing == .after or action == .skip) {
         if (t._new != t._original_new) pg.heap_freetuple(t._new);
         return null;

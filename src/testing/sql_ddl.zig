@@ -9,6 +9,44 @@ fn echoMood(value: Mood) Mood {
 }
 const items = .{ ddl.function("echo", "demo_echo", echoMood, .{}), ddl.define(Mood) };
 
+pub fn testDdlEventTriggerMetadataOnlyAndOptInBindings() !void {
+    const Poison = struct {
+        fn audit(_: *const sql.EventTrigger) !void {
+            @compileError("event callback body reached");
+        }
+    };
+    const Audit = ddl.eventTrigger("audit_ddl", "audit_ddl", Poison.audit);
+    const function_only = comptime ddl.render("demo", .{Audit});
+    try std.testing.expectEqualStrings(
+        "CREATE FUNCTION \"audit_ddl\"() RETURNS event_trigger AS 'MODULE_PATHNAME', 'audit_ddl' LANGUAGE C;\n",
+        function_only,
+    );
+    try std.testing.expect(std.mem.find(u8, function_only, "CREATE EVENT TRIGGER") == null);
+    const End = ddl.bindEventTrigger("audit_changes", Audit, .{ .event = .ddl_command_end, .tags = &.{ "CREATE TABLE", "ALTER TABLE" } });
+    const Drop = ddl.bindEventTrigger("audit_drop", Audit, .{ .event = .sql_drop });
+    const script = comptime ddl.render("demo", .{ End, Drop, Audit });
+    try std.testing.expect(std.mem.startsWith(u8, script, function_only));
+    try std.testing.expect(std.mem.find(u8, script, "CREATE EVENT TRIGGER \"audit_changes\" ON ddl_command_end WHEN TAG IN (''''CREATE TABLE'''', ''''ALTER TABLE'''') EXECUTE FUNCTION '' || ns || ''.\"audit_ddl\"()") != null);
+    try std.testing.expect(std.mem.find(u8, script, "CREATE EVENT TRIGGER \"audit_drop\" ON sql_drop EXECUTE FUNCTION '' || ns || ''.\"audit_ddl\"()") != null);
+}
+
+pub fn testDdlEventTriggerNestedSqlQuoting() !void {
+    const Poison = struct {
+        fn audit(_: *const sql.EventTrigger) void {
+            @compileError("event callback body reached");
+        }
+    };
+    const Audit = ddl.eventTrigger("audit'\"\\$body$", "quoted_event", Poison.audit);
+    const Binding = ddl.bindEventTrigger("binding'\"\\$body$", Audit, .{ .event = .ddl_command_start, .tags = &.{"TAG '\"\\$body$"} });
+    try std.testing.expectEqualStrings(
+        \\CREATE FUNCTION "audit'""\$body$"() RETURNS event_trigger AS 'MODULE_PATHNAME', 'quoted_event' LANGUAGE C;
+        \\DO LANGUAGE plpgsql E'DECLARE ns pg_catalog.text := pg_catalog.quote_ident(pg_catalog.current_schema()); BEGIN EXECUTE E''CREATE EVENT TRIGGER "binding''''""\\\\$body$" ON ddl_command_start WHEN TAG IN (E''''TAG ''''''''"\\\\\\\\$body$'''') EXECUTE FUNCTION '' || ns || E''."audit''''""\\\\$body$"()''; END';
+        \\
+    ,
+        comptime ddl.render("demo", .{ Binding, Audit }),
+    );
+}
+
 pub fn testDdlReverseDependenciesAndExactScalarSql() !void {
     const script = comptime ddl.render("demo", items);
     try std.testing.expect(std.mem.find(u8, script, "CREATE TYPE").? < std.mem.find(u8, script, "CREATE FUNCTION").?);
@@ -55,6 +93,54 @@ pub fn testDdlQuotingOverloadsAndNestedCompositeOrder() !void {
         "CREATE FUNCTION \"optional\"(integer) RETURNS integer AS 'MODULE_PATHNAME', 'demo_optional' LANGUAGE C;\n",
         comptime ddl.render("demo", .{ddl.function("optional", "demo_optional", optional, .{})}),
     );
+}
+
+const StreamMetadata = struct {
+    const State = struct {
+        pub fn next(_: *@This()) !sql.StreamStep(i32) {
+            @compileError("DDL analyzed stream next body");
+        }
+        pub fn deinit(_: *@This()) void {
+            @compileError("DDL analyzed stream deinit body");
+        }
+    };
+    fn series(_: pgzx.pg.FunctionCallInfo, _: i32) !State {
+        @compileError("DDL analyzed stream factory body");
+    }
+    const Alias = sql.Enum(Mood.identity, enum(u8) { ok = 9, sad = 5 });
+    const TableState = struct {
+        pub fn next(_: *@This()) sql.StreamStep(struct { @"odd\"field": ?sql.Array(Alias), number: i32 }) {
+            @compileError("DDL analyzed table next body");
+        }
+    };
+    fn table() TableState {
+        @compileError("DDL analyzed table factory body");
+    }
+    const Named = sql.Composite(Inner.identity, struct { mood: Alias });
+    const NamedState = struct {
+        pub fn next(_: *@This()) sql.StreamStep(?Named) {
+            @compileError("DDL analyzed named next body");
+        }
+    };
+    fn named() NamedState {
+        @compileError("DDL analyzed named factory body");
+    }
+};
+
+pub fn testDdlStreamMetadataWithoutAnalyzingBodies() !void {
+    const Script = comptime ddl.render("demo", .{ddl.streamFunction("series", "demo_series", StreamMetadata.series, .{ .strict = true })});
+    try std.testing.expectEqualStrings(
+        "CREATE FUNCTION \"series\"(integer) RETURNS SETOF integer AS 'MODULE_PATHNAME', 'demo_series' LANGUAGE C STRICT;\n",
+        Script,
+    );
+    const script = comptime ddl.render("demo", .{
+        ddl.streamFunction("table", "demo_stream_table", StreamMetadata.table, .{ .volatility = .stable, .parallel = .restricted }),
+        ddl.streamFunction("named", "demo_stream_named", StreamMetadata.named, .{}),
+        ddl.define(Inner),
+        ddl.define(Mood),
+    });
+    try std.testing.expect(std.mem.find(u8, script, "CREATE FUNCTION \"table\"() RETURNS TABLE (\"odd\"\"field\" \"mood\"[], \"number\" integer) AS 'MODULE_PATHNAME', 'demo_stream_table' LANGUAGE C STABLE PARALLEL RESTRICTED;\n") != null);
+    try std.testing.expect(std.mem.find(u8, script, "CREATE FUNCTION \"named\"() RETURNS SETOF \"inner\" AS 'MODULE_PATHNAME', 'demo_stream_named' LANGUAGE C;\n") != null);
 }
 
 const FixedCodec = struct {
@@ -129,7 +215,20 @@ fn final(state: ?i64) ?i64 {
 fn trigger(_: *sql.Trigger) sql.TriggerAction {
     return .proceed;
 }
+const StreamSeries = struct {
+    current: i32 = 0,
+    limit: i32,
+    pub fn next(self: *@This()) sql.StreamStep(i32) {
+        if (self.current >= self.limit) return .done;
+        defer self.current += 1;
+        return .{ .row = self.current };
+    }
+};
+fn streamSeries(n: i32) StreamSeries {
+    return .{ .limit = n };
+}
 const callbacks = .{
+    ddl.streamFunction("stream_series", "demo_stream_series", streamSeries, .{ .strict = true }),
     ddl.base(Token, "demo_token_in", "demo_token_out"),
     ddl.base(Packet, "demo_packet_in", "demo_packet_out"),
     ddl.setFunction("series", "demo_series", series, .{}),
@@ -156,6 +255,27 @@ pub fn testDdlBaseLayoutsSetAggregateAndTriggerSql() !void {
     try std.testing.expect(std.mem.find(u8, script, "CREATE AGGREGATE \"sum\"(integer) (SFUNC = '' || ns || ''.\"demo_step\", STYPE = bigint, FINALFUNC = '' || ns || ''.\"demo_final\", INITCOND = ''''0'''')") != null);
     try std.testing.expect(std.mem.find(u8, script, "CREATE FUNCTION \"trigger\"() RETURNS trigger AS 'MODULE_PATHNAME', 'demo_trigger' LANGUAGE C;\n") != null);
     try std.testing.expect(std.mem.find(u8, script, "CREATE TRIGGER") == null);
+}
+
+pub fn testDdlEventBindingsFollowAggregatesAndHaveTheirOwnNamespace() !void {
+    const Poison = struct {
+        fn audit(_: *const sql.EventTrigger) error{Failed}!void {
+            @compileError("event callback body reached");
+        }
+        fn plain() void {
+            @compileError("ordinary callback body reached");
+        }
+    };
+    const Audit = ddl.eventTrigger("audit_ddl", "audit_ddl", Poison.audit);
+    // Binding names share neither the function namespace nor native symbols.
+    const Binding = ddl.bindEventTrigger("audit_ddl", Audit, .{ .event = .table_rewrite });
+    const declarations = .{Binding} ++ callbacks ++ .{ Audit, ddl.function("audit_ddl", "audit_scalar", integer, .{}), ddl.function("audit_drop", "drop_scalar", Poison.plain, .{}) };
+    const script = comptime ddl.render("demo", declarations);
+    try std.testing.expect(std.mem.find(u8, script, "CREATE AGGREGATE").? < std.mem.find(u8, script, "CREATE EVENT TRIGGER").?);
+    try std.testing.expect(std.mem.find(u8, script, "CREATE FUNCTION \"audit_ddl\"(integer) RETURNS integer") != null);
+    try std.testing.expect(std.mem.find(u8, script, "CREATE FUNCTION \"audit_drop\"() RETURNS void") != null);
+    try std.testing.expect(std.mem.find(u8, script, "ON table_rewrite EXECUTE FUNCTION '' || ns || ''.\"audit_ddl\"()") != null);
+    try std.testing.expect(std.mem.find(u8, script, "WHEN TAG") == null);
 }
 
 pub fn testDdlBaseExplicitSchemaQualifiesBothCallbacksStatically() !void {
@@ -282,19 +402,176 @@ pub fn testDdlStrictAggregateExplicitAndFirstInputInitialization() !void {
     try std.testing.expectEqualStrings("it's\\%I", try empty.get([]const u8, 4));
 }
 
+const ParallelMetadata = struct {
+    fn combine(_: ?i64, _: ?i64) ?i64 {
+        @compileError("DDL analyzed combine body");
+    }
+    const parts = .{
+        .step = .{ .symbol = "parallel_step", .func = step },
+        .combine = .{ .symbol = "parallel_combine", .func = combine },
+        .final = .{ .symbol = "parallel_final", .func = final },
+    };
+    // T deliberately resembles a SQL wrapper; it is NOT a SQL dependency.
+    const T = sql.Enum(.{ .extension = "missing", .name = "private" }, enum { ok });
+    fn managedStep(_: *sql.AggregateState(T), _: ?i32) void {
+        @compileError("DDL analyzed managed step body");
+    }
+    fn managedCombine(_: *sql.AggregateState(T), _: ?*const T) void {
+        @compileError("DDL analyzed managed combine body");
+    }
+    fn managedFinal(_: ?*const T) ?i64 {
+        @compileError("DDL analyzed managed final body");
+    }
+    fn serial(_: *const T) []const u8 {
+        @compileError("DDL analyzed serial body");
+    }
+    fn deserial(_: []const u8) T {
+        @compileError("DDL analyzed deserial body");
+    }
+    const managed = .{
+        .step = .{ .symbol = "managed_step", .func = managedStep },
+        .combine = .{ .symbol = "managed_combine", .func = managedCombine },
+        .final = .{ .symbol = "managed_final", .func = managedFinal },
+        .serial = .{ .symbol = "managed_serial", .func = serial },
+        .deserial = .{ .symbol = "managed_deserial", .func = deserial },
+    };
+};
+
+pub fn testDdlParallelRolesPoliciesAndPrivateInternalMetadata() !void {
+    const script = comptime ddl.render("demo", .{ddl.parallelAggregate("my_sum", ParallelMetadata.parts, .{ .parallel = .safe })});
+    try std.testing.expect(std.mem.find(u8, script, "COMBINEFUNC = '' || ns || ''.\"parallel_combine\", PARALLEL = SAFE)") != null);
+    try std.testing.expect(std.mem.find(u8, script, "SERIALFUNC") == null);
+    const unsafe = comptime ddl.render("demo", .{ddl.parallelAggregate("my_sum", ParallelMetadata.parts, .{ .step = .{ .parallel = .safe }, .combine = .{ .parallel = .safe }, .final = .{ .parallel = .safe } })});
+    try std.testing.expect(std.mem.find(u8, unsafe, "PARALLEL = UNSAFE") != null);
+    const managed = comptime ddl.render("demo", .{ddl.parallelAggregate("managed", ParallelMetadata.managed, .{ .parallel = .safe })});
+    inline for (.{
+        "CREATE FUNCTION \"managed_step\"(internal, integer) RETURNS internal AS 'MODULE_PATHNAME', 'managed_step' LANGUAGE C;\n",
+        "CREATE FUNCTION \"managed_combine\"(internal, internal) RETURNS internal AS 'MODULE_PATHNAME', 'managed_combine' LANGUAGE C;\n",
+        "CREATE FUNCTION \"managed_final\"(internal) RETURNS bigint AS 'MODULE_PATHNAME', 'managed_final' LANGUAGE C;\n",
+        "CREATE FUNCTION \"managed_serial\"(internal) RETURNS bytea AS 'MODULE_PATHNAME', 'managed_serial' LANGUAGE C STRICT;\n",
+        "CREATE FUNCTION \"managed_deserial\"(bytea, internal) RETURNS internal AS 'MODULE_PATHNAME', 'managed_deserial' LANGUAGE C STRICT;\n",
+        "SERIALFUNC = '' || ns || ''.\"managed_serial\", DESERIALFUNC = '' || ns || ''.\"managed_deserial\", PARALLEL = SAFE)",
+    }) |fragment| try std.testing.expect(std.mem.find(u8, managed, fragment) != null);
+    try std.testing.expect(std.mem.find(u8, managed, "INITCOND") == null);
+}
+
+const MovingMetadata = struct {
+    fn add(_: i32, _: i32) i32 {
+        @compileError("DDL analyzed moving forward body");
+    }
+    fn result(_: ?i32) ?i32 {
+        @compileError("DDL analyzed moving final body");
+    }
+    fn leave(_: i32, _: i32) sql.Inverse(i32) {
+        @compileError("DDL analyzed moving inverse body");
+    }
+    const parts = .{
+        .plain = .{ .step = .{ .symbol = "ddl_win_add", .func = add }, .final = .{ .symbol = "ddl_win_result", .func = result } },
+        .moving = .{ .step = .{ .symbol = "ddl_win_enter", .func = add }, .inverse = .{ .symbol = "ddl_win_leave", .func = leave } },
+    };
+    const strict = ddl.MovingAggregateOptions{
+        .plain = .{ .step = .{ .strict = true } },
+        .moving = .{ .step = .{ .strict = true }, .inverse = .{ .strict = true } },
+    };
+};
+
+pub fn testDdlMovingStrictDefaultsWithoutFinalOrBodyAnalysis() !void {
+    // Bare metadata is also an eager consumer, without native exports or render.
+    comptime {
+        _ = ddl.movingAggregate("bare", MovingMetadata.parts, MovingMetadata.strict);
+    }
+    const script = comptime ddl.render("demo", .{ddl.movingAggregate("window_sum", MovingMetadata.parts, MovingMetadata.strict)});
+    inline for (.{ "MSFUNC = ", "MINVFUNC = ", "MSTYPE = integer", "PARALLEL = UNSAFE" }) |fragment|
+        try std.testing.expect(std.mem.find(u8, script, fragment) != null);
+    try std.testing.expect(std.mem.find(u8, script, "MFINALFUNC") == null);
+}
+
+const MovingManagedMetadata = struct {
+    fn leave(_: *sql.AggregateState(ParallelMetadata.T), _: ?i32) sql.Inverse(void) {
+        @compileError("DDL analyzed managed inverse body");
+    }
+    const branch = .{
+        .step = .{ .symbol = "moving_managed_step", .func = ParallelMetadata.managedStep },
+        .inverse = .{ .symbol = "moving_managed_inverse", .func = leave },
+        .final = .{ .symbol = "moving_managed_final", .func = ParallelMetadata.managedFinal },
+    };
+    fn enter(_: ?i64, _: ?i32) i64 {
+        @compileError("DDL analyzed SQL moving body");
+    }
+    fn inverse(_: i64, _: ?i32) sql.Inverse(i64) {
+        @compileError("DDL analyzed SQL inverse body");
+    }
+    const sql_branch = .{
+        .step = .{ .symbol = "moving_sql_step", .func = enter },
+        .inverse = .{ .symbol = "moving_sql_inverse", .func = inverse },
+    };
+};
+
+pub fn testDdlMovingMixedStatesAllRolesAndIndependentPolicies() !void {
+    inline for (.{ ParallelMetadata.parts, ParallelMetadata.managed, .{ .step = ParallelMetadata.managed.step, .final = ParallelMetadata.managed.final } }) |plain| {
+        inline for (.{ MovingManagedMetadata.branch, MovingManagedMetadata.sql_branch }) |moving_branch| {
+            const script = comptime ddl.render("demo", .{ddl.movingAggregate("mixed", .{ .plain = plain, .moving = moving_branch }, .{ .parallel = .restricted })});
+            try std.testing.expect(std.mem.find(u8, script, "PARALLEL = RESTRICTED") != null);
+            try std.testing.expect(std.mem.find(u8, script, "MINVFUNC = ") != null);
+            if (@hasField(@TypeOf(plain), "serial")) {
+                try std.testing.expect(std.mem.find(u8, script, "SERIALFUNC = ").? < std.mem.find(u8, script, "MSFUNC = ").?);
+                try std.testing.expect(std.mem.find(u8, script, "CREATE FUNCTION \"managed_deserial\"(bytea, internal) RETURNS internal") != null);
+            }
+            if (@hasField(@TypeOf(moving_branch), "final")) {
+                try std.testing.expect(std.mem.find(u8, script, "MSTYPE = internal, MFINALFUNC = ") != null);
+                try std.testing.expect(std.mem.find(u8, script, "CREATE FUNCTION \"moving_managed_inverse\"(internal, integer) RETURNS internal") != null);
+            } else try std.testing.expect(std.mem.find(u8, script, "MSTYPE = bigint") != null);
+        }
+    }
+    const quoted = comptime ddl.render("demo", .{ddl.movingAggregate("win'\"sum", MovingMetadata.parts, .{
+        .plain = .{ .initial = "1'\\", .step = .{ .strict = true, .volatility = .immutable } },
+        .moving = .{ .initial = "2'\\", .step = .{ .strict = true }, .inverse = .{ .strict = true } },
+    })});
+    try std.testing.expect(std.mem.find(u8, quoted, "CREATE AGGREGATE \"win''''\"\"sum\"") != null);
+    // INITCOND and MINITCOND pass through both SQL literal quoting layers.
+    try std.testing.expect(std.mem.find(u8, quoted, "INITCOND = E''''1") != null);
+    try std.testing.expect(std.mem.find(u8, quoted, "MINITCOND = E''''2") != null);
+    try std.testing.expect(std.mem.find(u8, quoted, "LANGUAGE C STRICT IMMUTABLE") != null);
+    try std.testing.expect(std.mem.find(u8, quoted, "READ_WRITE") == null);
+}
+
+pub fn testDdlMovingNamedDependenciesAndInverseAbi() !void {
+    const F = struct {
+        const Foreign = sql.Enum(.{ .extension = "foreign", .name = "mood" }, enum { ok });
+        fn step(_: ?Foreign, _: Foreign) Foreign {
+            @compileError("DDL analyzed named step");
+        }
+        fn final(_: ?Foreign) ?Foreign {
+            @compileError("DDL analyzed named final");
+        }
+        fn inverse(_: Foreign, _: Foreign) sql.Inverse(Foreign) {
+            @compileError("DDL analyzed named inverse");
+        }
+    };
+    const script = comptime ddl.render("demo", .{ ddl.requires("foreign", "dep\"schema"), ddl.movingAggregate("named", .{
+        .plain = .{ .step = .{ .symbol = "named_s", .func = F.step }, .final = .{ .symbol = "named_f", .func = F.final } },
+        .moving = .{ .step = .{ .symbol = "named_ms", .func = F.step }, .inverse = .{ .symbol = "named_mi", .func = F.inverse } },
+    }, .{}) });
+    try std.testing.expect(std.mem.find(u8, script, "CREATE FUNCTION \"named_mi\"(\"dep\"\"schema\".\"mood\", \"dep\"\"schema\".\"mood\") RETURNS \"dep\"\"schema\".\"mood\"") != null);
+    try std.testing.expect(std.mem.find(u8, script, "Inverse") == null);
+}
+
 pub fn testDdlRegistrationDispatchesOriginalCallbacks() !void {
     const s = try pgzx.spi.connect();
     defer pgzx.spi.finish();
     _ = try pgzx.spi.exec("CREATE FUNCTION pg_temp.ddl_registered(integer) RETURNS integer AS '$libdir/pgzx_unit','demo_registered' LANGUAGE C; " ++
         "CREATE FUNCTION pg_temp.ddl_series(integer) RETURNS SETOF integer AS '$libdir/pgzx_unit','demo_series' LANGUAGE C; " ++
+        "CREATE FUNCTION pg_temp.ddl_stream_series(integer) RETURNS SETOF integer AS '$libdir/pgzx_unit','demo_stream_series' LANGUAGE C STRICT; " ++
         "CREATE FUNCTION pg_temp.ddl_step(bigint,integer) RETURNS bigint AS '$libdir/pgzx_unit','demo_step' LANGUAGE C; " ++
         "CREATE FUNCTION pg_temp.ddl_final(bigint) RETURNS bigint AS '$libdir/pgzx_unit','demo_final' LANGUAGE C; " ++
         "CREATE AGGREGATE pg_temp.ddl_sum(integer) (SFUNC=pg_temp.ddl_step,STYPE=bigint,FINALFUNC=pg_temp.ddl_final)", .{});
-    var rows = try s.query("SELECT pg_temp.ddl_registered(NULL) IS NULL, pg_temp.ddl_registered(42), (SELECT sum(v) FROM pg_temp.ddl_series(7) v), (SELECT pg_temp.ddl_sum(v) FROM (VALUES (3),(4)) t(v))", .{});
+    var rows = try s.query("SELECT pg_temp.ddl_registered(NULL) IS NULL, pg_temp.ddl_registered(42), (SELECT sum(v) FROM pg_temp.ddl_series(7) v), (SELECT pg_temp.ddl_sum(v) FROM (VALUES (3),(4)) t(v)), (SELECT array_agg(v) FROM pg_temp.ddl_stream_series(4) v)", .{});
     defer rows.deinit();
     try std.testing.expect(rows.next());
     try std.testing.expect(try rows.get(bool, 1));
     try std.testing.expectEqual(42, try rows.get(i32, 2));
     try std.testing.expectEqual(7, try rows.get(i64, 3));
     try std.testing.expectEqual(7, try rows.get(i64, 4));
+    const values = try rows.get(sql.Array(i32), 5);
+    try std.testing.expectEqualSlices(?i32, &.{ 0, 1, 2, 3 }, values.elements);
 }

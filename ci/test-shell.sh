@@ -29,7 +29,7 @@ fail() {
 pg=$fixture/pg
 work=$fixture/work
 mkdir -p "$fixture/bin" "$pg"/{bin,include,lib,locale,share,extensions,sql/sub} "$work"
-for cmd in awk bash cat chmod cp dirname find ln ls mkdir realpath rm sed sort; do
+for cmd in awk bash cat chmod cp dirname find grep ln ls mkdir realpath rm sed sort; do
 	ln -s "$(type -P "$cmd")" "$fixture/bin/$cmd"
 done
 # Multicall coreutils selects the applet by basename. Keep mktemp outside the stub PATH.
@@ -198,19 +198,71 @@ case "${0##*/} $*" in
 	options="-c listen_addresses= -k $cluster -p 5432"
 	case ${6% } in
 	"$options") ;;
-	"$options -c shared_preload_libraries=pgzx_unit") record preload ;;
+	"$options -c shared_preload_libraries=pgzx_unit -c lc_messages=C" | "$options -c shared_preload_libraries=pgzx_unit -c lc_messages=C -c logging_collector=off")
+		if [[ ${PGZX_TEST_DISPOSABLE:-} == 1 ]]; then
+			: >"$cluster/marked"
+			record preload
+		else
+			record manual-preload
+		fi
+		;;
 	*) exit 2 ;;
 	esac
+	# Model packages whose default collector would redirect away from server.log.
+	if [[ $* == *'logging_collector=off'* ]]; then : >"$cluster/collector-off"; fi
+	: >"$cluster/server.log"
 	# The starter only calls pg_ctl to stop a server with a nonempty PID file.
 	printf 'fixture postmaster\n' >"$2/postmaster.pid"
 	;;
 'pg_ctl -D '*'-m immediate stop' | 'pg_ctl -D '*'-m immediate -w stop')
 	if [[ $2 == "$PGHOST/data" ]]; then record stop; else record starter-stop; fi
-	if [[ $FAIL_STEP == stop ]]; then exit 1; fi
+	if [[ $FAIL_STEP == stop && -f $cluster/marked ]]; then exit 1; fi
 	rm -- "$2/postmaster.pid"
 	;;
 "zig build -freference-trace -p $PG_HOME install-unit") record install-unit ;;
-"zig build -freference-trace -p $PG_HOME -Dtest-socket=$PGHOST unit") ;;
+"zig build -freference-trace -p $PG_HOME -Dtest-socket=$PGHOST unit")
+	[[ -s $PGHOST/data/postmaster.pid ]]
+	case ${PGZX_EXPECT_DISPOSABLE:-} in
+	off)
+		[[ ! -f $PGHOST/marked ]]
+		record manual-unit
+		phase=manual
+		if [[ $FAIL_STEP == manual ]]; then exit 1; fi
+		;;
+	on) [[ -f $PGHOST/marked ]]; record marked-unit; phase=marked ;;
+	*) exit 2 ;;
+	esac
+	if [[ $FAIL_STEP == "$phase-"* ]]; then
+		case ${FAIL_STEP#"$phase-"} in
+		cache) warning='cache reference leak: cache pg_proc (45), tuple 3/2 has count 1' ;;
+		plan) warning='plancache reference leak: plan 0x123 not closed' ;;
+		relation) warning='relcache reference leak: relation "demo" not closed' ;;
+		descriptor) warning='TupleDesc reference leak: TupleDesc 0x123 (42,-1) still referenced' ;;
+		snapshot) warning='Snapshot reference leak: Snapshot 0x123 still referenced' ;;
+		context) warning='HMAC context reference leak: context 0x123 still referenced' ;;
+		file) warning='temporary file leak: File 42 still referenced' ;;
+		dsm) warning='dynamic shared memory leak: segment 42 still referenced' ;;
+		buffer) warning='buffer refcount leak: [001] (rel=base/1/2, blockNum=0)' ;;
+		local) warning='local buffer refcount leak: [001] (rel=base/1/2, blockNum=0)' ;;
+		tuples) warning='attempt to delete invalid SPITupleTable 0x123' ;;
+		resource) warning='resource was not closed: plancache reference 0x123' ;;
+		libpq) warning='libpq error message: ERROR:  division by zero'; printf 'WARNING:  %s\n' "$warning" >&2 ;;
+		read | command-read) rm -- "$PGHOST/server.log"; warning='' ;;
+		command) warning='' ;;
+		command-warning) warning='resource was not closed: cache pg_proc (47), tuple 3/2 has count 1' ;;
+		*) exit 2 ;;
+		esac
+		if [[ -n $warning ]]; then
+			# Collector-enabled packages send native warnings to another file.
+			if [[ -f $PGHOST/collector-off ]]; then log=server.log; else log=collector.log; fi
+			printf '2026-12-28 UTC [31] WARNING:  %s\n' "$warning" >>"$PGHOST/$log"
+		fi
+		if [[ $FAIL_STEP == "$phase-command"* ]]; then
+			printf 'fixture unit command failed\n' >&2
+			exit 7
+		fi
+	fi
+	;;
 "zig build -freference-trace -p $PG_HOME unit") record unit ;;
 "zig build -p $PG_HOME pg_regress --verbose") record regress ;;
 "zig build -freference-trace -p $PG_HOME" | 'zig build pg_regress --verbose')
@@ -255,11 +307,12 @@ for example in char_count_zig pghostname_zig; do
 done
 
 ci_case() (
-	local version=$1 want_events=$2 fail_step=${3:-} status=0
+	local version=$1 want_events=$2 fail_step=${3:-} want_status=${4:-0} status=0
 	cd -- "$work"
 	output=$fixture/ci-$version.log
 	: >"$fixture/events"
-	isolated SERVER_VERSION="$version" FAIL_STEP="$fail_step" bash "$repo/ci/run.sh" >"$output" 2>&1 || status=$?
+	# An inherited marker must not turn the manual control into another opt-in run.
+	isolated PGZX_TEST_DISPOSABLE="${fail_step:+1}" SERVER_VERSION="$version" FAIL_STEP="$fail_step" bash "$repo/ci/run.sh" >"$output" 2>&1 || status=$?
 	[[ $(<"$fixture/events") == "$want_events" ]] || fail "wrong fixtures or missing cluster stop ($version): $(<"$fixture/events")"
 	if [[ $fail_step == stop ]]; then
 		cluster=$(tail -n 1 "$fixture/clusters")
@@ -270,18 +323,52 @@ ci_case() (
 	while IFS= read -r cluster; do
 		[[ ! -e $cluster ]] || fail "cluster was not removed ($version): $cluster"
 	done <"$fixture/clusters"
-	if [[ $fail_step == starter ]]; then
+	if [[ $fail_step == manual ]]; then
+		[[ $status == 1 ]] || fail "CI did not propagate the manual unit failure ($version)"
+	elif [[ $fail_step == starter ]]; then
 		[[ $status == 1 ]] || fail "CI did not propagate the starter failure ($version)"
 		grep -Fxq 'fixture starter regression diff' "$output" || fail "CI lost the starter diff ($version)"
 	else
-		[[ $status == 0 ]] || fail "CI exited $status ($version)"
+		[[ $status == "$want_status" ]] || fail "CI exited $status, wanted $want_status ($version, $fail_step)"
+		case $fail_step in
+			*-cache | *-plan | *-relation | *-descriptor | *-snapshot | *-context | *-file | *-dsm | *-buffer | *-local | *-resource | *-command-warning)
+				grep -Eq 'WARNING:  .* (leak|was not closed):' "$output" || fail 'CI lost the native resource warning'
+				;;
+			*-tuples) grep -Fq 'WARNING:  attempt to delete invalid SPITupleTable' "$output" || fail 'CI lost the tuple table warning' ;;
+			*-libpq) grep -Fq 'WARNING:  libpq error message: ERROR:  division by zero' "$output" || fail 'CI lost the expected libpq warning' ;;
+			*-read) grep -Fq 'server.log' "$output" || fail 'CI lost the log read diagnostic' ;;
+		esac
+		if [[ $fail_step == *-command* ]]; then
+			grep -Fxq 'fixture unit command failed' "$output" || fail 'CI lost the unit command diagnostic'
+		fi
 	fi
 )
-pg19_events=$'install-unit\npreload\nshmem\nstarter\nstarter-stop\nstop'
+manual_events=$'install-unit\nmanual-preload\nmanual-unit\nstop'
+preload_events=$manual_events$'\npreload\nmarked-unit'
+pg19_events=$preload_events$'\nshmem\nstarter\nstarter-stop\nstop'
 ci_case 19.0-local "$pg19_events"
 ci_case 19beta2-local "$pg19_events" starter
-preload_events=$'install-unit\npreload\nstop'
-ci_case 15.19 "$preload_events"
-ci_case 18.6-local "$preload_events"
-ci_case 18.6-local "$preload_events" stop
+ci_case 15.19 "$preload_events"$'\nstop'
+ci_case 18.6-local "$preload_events"$'\nstop'
+ci_case 18.6-local "$manual_events" manual
+for version in 16.11 17.7; do ci_case "$version" "$preload_events"$'\nstop'; done
+for phase in manual marked; do
+	if [[ $phase == manual ]]; then events=$manual_events; else events=$preload_events$'\nstop'; fi
+	# PG15-16 name each resource class; PG17-19 use generic resources.
+	for version in 15.19 16.11; do
+		for warning in cache plan relation descriptor snapshot context file dsm buffer; do ci_case "$version" "$events" "$phase-$warning" 1; done
+	done
+	for version in 17.7 18.6-local 19.0-local; do
+		ci_case "$version" "$events" "$phase-resource" 1
+		ci_case "$version" "$events" "$phase-local" 1
+	done
+	ci_case 19.0-local "$events" "$phase-tuples" 1
+	ci_case 18.6-local "$events" "$phase-read" 2
+	for failure in command command-warning command-read; do
+		ci_case 18.6-local "$events" "$phase-$failure" 7
+	done
+	ci_case 15.19 "$preload_events"$'\nstop' "$phase-libpq"
+	ci_case 19.0-local "$pg19_events" "$phase-libpq"
+done
+ci_case 18.6-local "$preload_events"$'\nstop' stop
 printf 'Shell regressions passed\n'

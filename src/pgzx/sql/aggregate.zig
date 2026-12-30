@@ -1,6 +1,5 @@
 const pg = @import("pgzx_pgsys");
 const function = @import("function.zig");
-const fmgr = @import("../fmgr.zig");
 const err = @import("../err.zig");
 
 pub fn signature(comptime transition: anytype, comptime finalize: anytype) type {
@@ -36,24 +35,42 @@ pub inline fn aggregate(comptime transition_name: []const u8, comptime transitio
     register(final_name, final);
 }
 
-inline fn register(comptime name: []const u8, comptime callback: anytype) void {
+pub inline fn register(comptime name: []const u8, comptime callback: anytype) void {
+    registerWithContext(name, callback, .aggregate);
+}
+
+pub const CallContext = enum { aggregate, aggregate_or_window, window };
+
+pub inline fn registerWithContext(comptime name: []const u8, comptime callback: anytype, comptime context: CallContext) void {
     const Wrapper = struct {
         fn call(fcinfo: pg.FunctionCallInfo) callconv(.c) pg.Datum {
-            const nd = invoke(callback, fcinfo) catch |e| function.raiseSql(e);
+            const nd = invokeWithContext(callback, fcinfo, context) catch |e| function.raiseSql(e);
             fcinfo.*.isnull = nd.isnull;
             return if (nd.isnull) 0 else nd.value;
         }
     };
-    fmgr.PG_FUNCTION_INFO_V1(name);
-    @export(&Wrapper.call, .{ .name = name });
+    function.exportCallback(name, &Wrapper.call);
 }
 
 /// Check native context before the shared scalar ABI validates/decodes storage.
 /// Keep output in the executor's call context: nodeAgg owns promotion and frees
 /// replaced by-reference state. Allocating every result in aggcontext would leak.
 pub fn invoke(comptime callback: anytype, fcinfo: pg.FunctionCallInfo) !pg.NullableDatum {
+    return invokeWithContext(callback, fcinfo, .aggregate);
+}
+
+pub fn checkContext(fcinfo: pg.FunctionCallInfo, comptime policy: CallContext) !void {
     if (fcinfo == null or fcinfo.*.flinfo == null) return error.SqlTypeMismatch;
-    if (try err.wrap(pg.AggCheckCallContext, .{ fcinfo, @as([*c]pg.MemoryContext, null) }) != pg.AGG_CONTEXT_AGGREGATE)
-        return error.SqlAggregateContext;
+    const context = try err.wrap(pg.AggCheckCallContext, .{ fcinfo, @as([*c]pg.MemoryContext, null) });
+    const allowed = switch (policy) {
+        .aggregate => context == pg.AGG_CONTEXT_AGGREGATE,
+        .aggregate_or_window => context == pg.AGG_CONTEXT_AGGREGATE or context == pg.AGG_CONTEXT_WINDOW,
+        .window => context == pg.AGG_CONTEXT_WINDOW,
+    };
+    if (!allowed) return error.SqlAggregateContext;
+}
+
+pub fn invokeWithContext(comptime callback: anytype, fcinfo: pg.FunctionCallInfo, comptime context: CallContext) !pg.NullableDatum {
+    try checkContext(fcinfo, context);
     return function.invoke(callback, fcinfo);
 }
